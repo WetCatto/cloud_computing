@@ -3697,10 +3697,12 @@ step "6/8  Your PiFiles password"
 # =============================================================================
 if sudo test -f "$CONF_DIR/auth.json"; then
   ok "A password is already set"
+  # shellcheck disable=SC2024  # reads the terminal, not a root-only file
   if confirm "Change it now?"; then sudo /usr/local/bin/pifiles-passwd </dev/tty; fi
 else
   info "Choose the password you'll type to open your files. A few random words"
   info "(e.g. 'mango river lamp seven') is strong and easy to remember."
+  # shellcheck disable=SC2024  # reads the terminal, not a root-only file
   sudo /usr/local/bin/pifiles-passwd </dev/tty
 fi
 
@@ -3726,6 +3728,7 @@ else
   info "Tailscale Serve will give PiFiles a real HTTPS address and become the ONLY way in."
   info "If a link appears below, open it, turn on HTTPS for your tailnet, and come back;"
   info "the script continues by itself."
+  # shellcheck disable=SC2024  # reads the terminal, not a root-only file
   if sudo tailscale serve --bg --https=443 "http://127.0.0.1:$PORT" </dev/tty \
      && sudo tailscale serve status 2>/dev/null | grep -q "127.0.0.1:$PORT"; then
     # Close the direct door: the app now listens only on the Pi itself,
