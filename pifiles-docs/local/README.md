@@ -120,6 +120,6 @@ published port, PiFiles can't tell devices apart or trust Tailscale's identity h
 |---|---|
 | `Address already in use` | Something else uses port 8000. Use `PIFILES_LOCAL_PORT=8080` (and open http://localhost:8080) |
 | `Docker isn't running` | Start Docker Desktop and wait until it says it's running |
-| "Too many wrong passwords" | Wait the time it shows (1 minute after 5 wrong tries, doubling up to 1 hour), or stop and start the app. Lockouts are kept in memory in v1; from v2 they survive restarts |
+| "Too many wrong passwords" | Wait the time it shows (1 minute after 5 wrong tries, doubling up to 1 hour). Lockouts are stored in the database, so restarting doesn't clear them; `local/run-local.sh reset` does (it deletes everything) |
 | Drive page says "Drive controls aren't installed" | The fake control service isn't running. Restart with `local/run-local.sh python` or `docker` |
 | The file list says the drive isn't connected | You ejected it. Choose **Mount** on the Drive & server page, or rename `local/data/srv/files.ejected` back to `files` |

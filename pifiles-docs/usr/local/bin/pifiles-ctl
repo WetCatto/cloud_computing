@@ -13,6 +13,7 @@ pifiles-ctl - one place to control PiFiles and its USB drive.
   pifiles-ctl passwd               change the PiFiles password
   pifiles-ctl log [N]              show the command log (last N lines)
   pifiles-ctl applog [N]           show the app's own log
+  pifiles-ctl db                   database summary: table sizes, last 10 file events (read-only)
   pifiles-ctl --dry-run ACTION     print the commands without running them
 
 Every action prints each command before it runs and records it, with its
@@ -40,7 +41,7 @@ APP_UNIT = "pifiles.service"
 LOG_MAX = 1_000_000
 
 ROOT_ACTIONS = {"mount", "eject", "start", "stop", "restart", "off",
-                "boot-on", "boot-off", "backup", "passwd", "log", "applog"}
+                "boot-on", "boot-off", "backup", "passwd", "log", "applog", "db"}
 WEB_ACTIONS = {"status", "mount", "eject", "off", "stop", "restart", "backup", "log", "applog"}
 
 
@@ -62,6 +63,8 @@ CONF = load_conf()
 ROOT = os.path.normpath(CONF.get("PIFILES_ROOT") or "/srv/files")
 PORT = CONF.get("PIFILES_PORT") or "8000"
 PUBLIC_URL = CONF.get("PIFILES_PUBLIC_URL") or ""
+APP_USER = CONF.get("PIFILES_USER") or ""
+DB_PATH = CONF.get("PIFILES_DB") or "/var/lib/pifiles/pifiles.db"
 DRY = False
 WEB = False
 SOURCE = "terminal"
@@ -258,10 +261,25 @@ def status():
     st["app"], st["app_boot"] = app_state()
     st["backup_configured"] = os.path.exists(BACKUP_BIN)
     st["backup_last"] = last_backup() if st["backup_configured"] else ""
+    st["db_path"] = DB_PATH
+    st["db_bytes"] = db_size()
     st["host"] = socket.gethostname()
     st["port"] = PORT
     st["url"] = PUBLIC_URL
     return st
+
+
+def db_size():
+    """Database size on the microSD, including its WAL side files. None if missing."""
+    if not os.path.exists(DB_PATH):
+        return None
+    total = 0
+    for suffix in ("", "-wal", "-shm"):
+        try:
+            total += os.path.getsize(DB_PATH + suffix)
+        except OSError:
+            pass
+    return total
 
 
 def human(n):
@@ -294,6 +312,8 @@ def print_status(st, url=True):
         print("  Open   : " + (PUBLIC_URL or "http://%s:%s" % (ts_name(), st["port"])))
     if st["backup_configured"]:
         print("  Backup : " + (st["backup_last"] or "no backup has run yet"))
+    if st.get("db_bytes") is not None:
+        print("  DB     : %s  %s" % (human(st["db_bytes"]), c("2", st["db_path"])))
 
 
 # --------------------------------------------------------------------------- #
@@ -459,6 +479,48 @@ def a_applog(n=150):
     print(out or "(no app log entries)", flush=True)
 
 
+# Runs as the app user (who owns the database), never as root: a root-owned
+# -shm/-wal side file would stop the app from opening its own database.
+# mode=ro: this never changes anything.
+DB_REPORT = r"""
+import os, sqlite3, sys, time
+path = sys.argv[1]
+c = sqlite3.connect("file:%s?mode=ro" % path, uri=True, timeout=5)
+print("Schema version : %d" % c.execute("PRAGMA user_version").fetchone()[0])
+print("Journal mode   : %s" % c.execute("PRAGMA journal_mode").fetchone()[0])
+print()
+print("  %-16s %8s" % ("table", "rows"))
+for (t,) in c.execute("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name"):
+    print("  %-16s %8d" % (t, c.execute('SELECT COUNT(*) FROM "%s"' % t.replace('"', '""')).fetchone()[0]))
+now = time.time()
+print("  (%d session(s) still valid)" % c.execute("SELECT COUNT(*) FROM sessions WHERE expires > ?", (now,)).fetchone()[0])
+print()
+print("Last 10 file events:")
+rows = c.execute("SELECT ts, action, path, new_path, ip, ts_login FROM file_events ORDER BY id DESC LIMIT 10").fetchall()
+for ts, action, p, new, ip, who in rows:
+    print("  %s  %-8s /%s%s  %s%s" % (time.strftime("%Y-%m-%d %H:%M", time.localtime(ts)), action, p,
+                                       " -> /" + new if new else "", ip, " (" + who + ")" if who else ""))
+if not rows:
+    print("  (none yet)")
+"""
+
+
+def a_db():
+    size = db_size()
+    if size is None:
+        raise Fail("No database at %s yet. It is created when the app starts." % DB_PATH)
+    print("Database       : %s (%s, on the microSD)" % (DB_PATH, human(size)))
+    cmd = [sys.executable, "-I", "-c", DB_REPORT, DB_PATH]
+    if os.geteuid() == 0 and APP_USER and APP_USER != "root":
+        cmd = ["runuser", "-u", APP_USER, "--"] + cmd
+    print(c("2", "$ %spython3 -I -c <read-only report> %s" % (
+        "runuser -u " + APP_USER + " -- " if cmd[0] == "runuser" else "", DB_PATH)), flush=True)
+    if DRY:
+        return
+    if subprocess.call(cmd) != 0:
+        raise Fail("Couldn't read the database.")
+
+
 ACTIONS = {
     "mount": ("Mount drive", a_mount),
     "eject": ("Eject drive", a_eject),
@@ -549,6 +611,7 @@ def menu():
         ("9", "passwd", "Change password"),
         ("10", "log", "Show command log"),
         ("11", "applog", "Show app log"),
+        ("12", "db", "Database summary (read-only)"),
     ]
     me = os.path.realpath(__file__)
     while True:
@@ -632,6 +695,13 @@ def main():
         return 0
     if action == "applog":
         a_applog(n or 150)
+        return 0
+    if action == "db":
+        try:
+            a_db()
+        except Fail as e:
+            print(c("31", "✗ " + str(e)))
+            return 1
         return 0
     return perform(action)
 

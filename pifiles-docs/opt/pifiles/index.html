@@ -223,6 +223,22 @@ dialog::backdrop{background:rgba(10,10,12,.45);backdrop-filter:blur(2px)}
 .cp-done svg{width:40px;height:40px;color:var(--accent);margin-bottom:10px}
 .cp-done code{display:inline-block;font:13px var(--mono);background:var(--panel-2);padding:4px 8px;border-radius:6px;margin:6px 0}
 .meter{cursor:pointer;border-radius:8px}
+
+/* activity */
+#activity{width:min(1040px,calc(100vw - 24px));height:min(780px,calc(100vh - 24px));max-width:none;max-height:none}
+#activity[open]{display:flex;flex-direction:column}
+.act-body{flex:1;min-height:0;overflow:auto}
+.act-table{width:100%;border-collapse:collapse;font-size:13.5px}
+.act-table th{position:sticky;top:0;background:var(--panel);text-align:left;font-weight:600;color:var(--muted);font-size:12px;padding:9px 12px;border-bottom:1px solid var(--line);z-index:1}
+.act-table td{padding:9px 12px;border-bottom:1px solid var(--line);vertical-align:top}
+.act-table td.when{white-space:nowrap;color:var(--muted)}
+.act-table td.what{white-space:nowrap}
+.act-table td.path{word-break:break-word;font:12.5px var(--mono)}
+.act-table td.path .to{color:var(--muted)}
+.act-table td.who{color:var(--muted);font-size:12.5px;word-break:break-all}
+.act-table .pill{margin-left:0}
+.act-more{display:flex;justify-content:center;padding:14px}
+.act-empty{padding:40px 16px;text-align:center;color:var(--muted)}
 .banner .btn{margin-left:auto;height:30px}
 
 /* toasts */
@@ -242,7 +258,16 @@ dialog::backdrop{background:rgba(10,10,12,.45);backdrop-filter:blur(2px)}
   .label .sub:empty{display:block}
   .hide-sm{display:none}
   .uploads{right:12px;bottom:12px}
-  #preview,#control{width:100vw;height:100vh;height:100dvh;border-radius:0;border:0}
+  #preview,#control,#activity{width:100vw;height:100vh;height:100dvh;border-radius:0;border:0}
+  .act-table thead{display:none}
+  .act-table tr{display:grid;grid-template-columns:1fr auto;gap:2px 10px;padding:10px 12px;border-bottom:1px solid var(--line)}
+  .act-table td{border:0;padding:0}
+  .act-table td.what{grid-column:1;grid-row:1}
+  .act-table td.when{grid-column:2;grid-row:1;text-align:right}
+  .act-table td.path{grid-column:1 / -1}
+  .act-table td.who.ip{grid-column:1}
+  .act-table td.who.acct{grid-column:2;text-align:right}
+  .act-table td.blank{display:none}
   .cp-body{display:block;overflow:auto}
   .cp-side{border-right:0;border-bottom:1px solid var(--line)}
   .cp-log .logbox{min-height:360px}
@@ -316,6 +341,7 @@ dialog::backdrop{background:rgba(10,10,12,.45);backdrop-filter:blur(2px)}
 <dialog id="dlg"></dialog>
 <dialog id="preview"></dialog>
 <dialog id="control" aria-label="Drive and server"></dialog>
+<dialog id="activity" aria-label="Activity"></dialog>
 <div id="toasts"></div>
 <input type="file" id="file-input" multiple hidden>
 <input type="file" id="dir-input" webkitdirectory multiple hidden>
@@ -379,6 +405,7 @@ const I = {
   plug: P('<path d="M9 3v5M15 3v5M7 8h10v3a5 5 0 0 1-10 0zM12 16v5"/>'),
   server: P('<rect x="4" y="4" width="16" height="7" rx="1.5"/><rect x="4" y="13" width="16" height="7" rx="1.5"/><path d="M8 7.5h.01M8 16.5h.01"/>'),
   backup: P('<path d="M4 12a8 8 0 1 0 2.3-5.6"/><path d="M4 4v5h5M12 8v4l3 2"/>'),
+  activity: P('<path d="M3 12h4l3-8 4 16 3-8h4"/>'),
   devices: P('<rect x="2" y="5" width="14" height="10" rx="1.5"/><path d="M6 19h6M9 15v4"/><rect x="17" y="9" width="5" height="11" rx="1.2"/>'),
 };
 const ico = name => h('span', { html: I[name], class: 'i' }).firstChild;
@@ -494,6 +521,7 @@ function showLogin(message) {
   if ($('#dlg').open) $('#dlg').close();
   if ($('#preview').open) $('#preview').close();
   if ($('#control').open) $('#control').close();
+  if ($('#activity').open) $('#activity').close();
   $('#app').classList.add('hidden');
   $('#login').classList.remove('hidden');
   $('#login-err').textContent = message || '';
@@ -795,6 +823,7 @@ $('#account-btn').addEventListener('click', ev => {
     { el: h('div', { class: 'who' }, state.tsUser ? 'Signed in · ' + state.tsUser : 'Signed in to PiFiles',
         h('br'), state.https ? 'Secure HTTPS connection' : 'Connected over Tailscale') },
     { icon: 'drive', label: 'Drive & server', fn: openControl },
+    { icon: 'activity', label: 'Activity', fn: openActivity },
     '-',
     { icon: 'logout', label: 'Sign out', fn: signOut },
     { icon: 'devices', label: 'Sign out all devices', fn: signOutAll },
@@ -1077,6 +1106,70 @@ async function reconnect() {
 }
 
 /* ------------------------------------------------------------------ *
+ * Activity (file changes and sign-ins, from the database)
+ * ------------------------------------------------------------------ */
+const act = { kind: '', next: null, busy: false, gen: 0 };
+const ACT_LABEL = {
+  upload: ['Uploaded', 'on'], mkdir: ['New folder', 'on'], rename: ['Renamed', ''], move: ['Moved', ''],
+  delete: ['Deleted', 'bad'], download: ['Downloaded', ''], zip: ['Downloaded zip', ''],
+};
+const LOGIN_LABEL = { ok: ['Signed in', 'on'], wrong_password: ['Wrong password', 'warn'], locked: ['Locked out', 'bad'], no_password_set: ['No password set', 'bad'] };
+function openActivity() {
+  closeMenu();
+  const d = $('#activity');
+  const tab = (k, label) => h('button', { class: 'tab' + (act.kind === k ? ' on' : ''), dataset: { kind: k }, role: 'tab', onclick: () => { act.kind = k; openActivity(); } }, label);
+  d.replaceChildren(
+    h('div', { class: 'pv-head' },
+      h('div', { class: 't' }, 'Activity', h('small', {}, 'File changes and sign-ins, newest first')),
+      h('button', { class: 'icon-btn', 'aria-label': 'Close', html: I.x, onclick: () => d.close() })),
+    h('div', { class: 'tabs', role: 'tablist' }, tab('', 'All'), tab('file', 'Files'), tab('login', 'Sign-ins')),
+    h('div', { class: 'act-body', id: 'act-body' },
+      h('table', { class: 'act-table' },
+        h('thead', {}, h('tr', {}, h('th', {}, 'Time'), h('th', {}, 'Action'), h('th', {}, 'Path'), h('th', {}, 'Device'), h('th', {}, 'Tailscale account'))),
+        h('tbody', { id: 'act-rows' })),
+      h('div', { class: 'act-more', id: 'act-more' }, h('span', { class: 'muted' }, 'Loading…'))));
+  if (!d.open) d.showModal();
+  act.next = null; act.busy = false; act.gen++;
+  loadActivity();
+}
+function actRow(e) {
+  let label, cls, path;
+  if (e.kind === 'login') {
+    [label, cls] = LOGIN_LABEL[e.reason] || [e.success ? 'Signed in' : 'Sign-in failed', e.success ? 'on' : 'bad'];
+    path = null;
+  } else {
+    [label, cls] = ACT_LABEL[e.action] || [e.action, ''];
+    path = [ '/' + e.path, e.new_path != null ? h('span', { class: 'to' }, ' → /' + e.new_path) : null,
+      e.bytes != null ? h('span', { class: 'to' }, '  ' + fmtSize(e.bytes)) : null ];
+  }
+  return h('tr', {},
+    h('td', { class: 'when', title: dfFull.format(new Date(e.ts * 1000)) }, fmtDate(e.ts) + (new Date(e.ts * 1000).toDateString() === new Date().toDateString() ? '' : ' ' + dfToday.format(new Date(e.ts * 1000)))),
+    h('td', { class: 'what' }, h('span', { class: 'pill ' + cls }, label)),
+    h('td', { class: 'path' + (path ? '' : ' blank') }, path || h('span', { class: 'to' }, '—')),
+    h('td', { class: 'who ip' }, e.ip),
+    h('td', { class: 'who acct' + (e.ts_login ? '' : ' blank') }, e.ts_login || '—'));
+}
+async function loadActivity() {
+  if (act.busy) return;
+  act.busy = true;
+  const gen = act.gen, more = $('#act-more');
+  try {
+    const q = { limit: 100 };
+    if (act.kind) q.kind = act.kind;
+    if (act.next) q.before = act.next;
+    const r = await api('GET', '/api/activity?' + qs(q));
+    const rows = $('#act-rows'); if (!rows || gen !== act.gen) return;
+    rows.append(...r.items.map(actRow));
+    act.next = r.next;
+    if (!rows.children.length) more.replaceChildren(h('div', { class: 'act-empty' }, 'Nothing yet. Uploads, changes and sign-ins will show up here.'));
+    else if (r.next) more.replaceChildren(h('button', { class: 'btn', onclick: loadActivity }, 'Load more'));
+    else more.replaceChildren(h('span', { class: 'muted' }, `That's everything from the last ${r.retention_days} days.`));
+  } catch (e) {
+    if (e.status !== 401 && more && gen === act.gen) more.replaceChildren(h('span', { class: 'muted' }, e.message));
+  } finally { if (gen === act.gen) act.busy = false; }
+}
+
+/* ------------------------------------------------------------------ *
  * Uploads
  * ------------------------------------------------------------------ */
 const up = { items: [], active: 0, max: 2, collapsed: false };
@@ -1284,7 +1377,7 @@ for (const b of $$('#selbar [data-act]')) {
   b.addEventListener('click', ACT[b.dataset.act]);
 }
 document.addEventListener('keydown', ev => {
-  if (!state.signedIn || $('#dlg').open || $('#preview').open || $('#control').open) return;
+  if (!state.signedIn || $('#dlg').open || $('#preview').open || $('#control').open || $('#activity').open) return;
   const typing = /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement.tagName) && document.activeElement.type !== 'checkbox';
   if (typing) return;
   if (ev.key === 'Escape') { closeMenu(); if (state.sel.size) { state.sel.clear(); render(); } }

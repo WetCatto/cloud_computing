@@ -261,9 +261,18 @@ Settings (environment variables, normally set in /etc/pifiles.conf):
   PIFILES_REQUIRE_MOUNT  1 = storage must be a mount point (default 1)
   PIFILES_EXTRA_HOSTS    extra Host names to accept, comma-separated
   PIFILES_AUTH_FILE      password hash file               (default /etc/pifiles/auth.json)
-  PIFILES_STATE_DIR      where sign-in sessions are kept  (default /var/lib/pifiles)
+  PIFILES_STATE_DIR      app state folder on the microSD   (default /var/lib/pifiles)
+  PIFILES_DB             SQLite database                  (default STATE_DIR/pifiles.db)
+  PIFILES_RETENTION_DAYS keep activity history this long  (default 180)
   PIFILES_TRUST_PROXY    1 = trust Tailscale Serve headers from localhost (default 1)
   PIFILES_ALLOWED_USERS  Tailscale logins allowed through the proxy, comma-separated
+
+Database (SQLite, on the microSD, never on the USB drive):
+  sessions        signed-in browsers (only a SHA-256 of each cookie token)
+  login_failures  wrong-password counts per device, so lockouts survive restarts
+  login_events    every sign-in attempt
+  file_events     every change to your files, plus downloads and zips
+  If the database can't be opened, the app still runs but nobody can sign in.
 
 Security layers:
   0. Reverse proxy: Tailscale Serve gives HTTPS and tells the app which
@@ -276,6 +285,10 @@ Security layers:
      for longer and longer.
   4. Browser protections: Host-header check (DNS rebinding), a custom header on
      every change (CSRF), a strict Content-Security-Policy, no framing.
+  5. Confinement: the app runs as an ordinary user in a locked-down container
+     (or systemd sandbox) that can write only to the storage drive, its state
+     folder and /tmp. Drive and server controls go through pifiles-ctl, which
+     accepts only a fixed list of actions over a private socket.
 
 Set or change the password (as root):  python3 server.py set-password
 """
@@ -294,6 +307,7 @@ import os
 import secrets
 import shutil
 import socket
+import sqlite3
 import sys
 import threading
 import time
@@ -302,7 +316,7 @@ import zipfile
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "1.0.0"
+VERSION = "2.0.0"
 
 ROOT = os.path.realpath(os.environ.get("PIFILES_ROOT", "/srv/files"))
 HOST = os.environ.get("PIFILES_HOST", "::")
@@ -326,7 +340,14 @@ EXTRA_HOSTS = {
 
 AUTH_FILE = os.environ.get("PIFILES_AUTH_FILE", "/etc/pifiles/auth.json")
 STATE_DIR = os.environ.get("PIFILES_STATE_DIR") or os.environ.get("STATE_DIRECTORY") or "/var/lib/pifiles"
-SESSION_FILE = os.path.join(STATE_DIR.split(":")[0], "sessions.json")
+SESSION_FILE = os.path.join(STATE_DIR.split(":")[0], "sessions.json")   # v1; imported once
+DB_PATH = os.environ.get("PIFILES_DB") or os.path.join(STATE_DIR.split(":")[0], "pifiles.db")
+try:
+    RETENTION_DAYS = max(1, int(os.environ.get("PIFILES_RETENTION_DAYS") or 180))
+except ValueError:
+    RETENTION_DAYS = 180
+FAILURE_FORGET = 24 * 3600         # a device's wrong-password count resets after a quiet day
+HOUSEKEEPING_EVERY = 3600
 COOKIE = "pifiles_session"
 SESSION_SHORT = 12 * 3600          # "keep me signed in" unticked
 SESSION_LONG = 30 * 24 * 3600      # "keep me signed in" ticked
@@ -516,13 +537,286 @@ def _token_id(token):
     return hashlib.sha256(token.encode()).hexdigest()
 
 
-class Auth:
-    """Password check, sessions and brute-force lockout."""
+# --------------------------------------------------------------------------- #
+# Database (SQLite on the microSD)
+# --------------------------------------------------------------------------- #
+class DbError(Exception):
+    pass
 
-    def __init__(self):
+
+# Each entry upgrades the schema by one version (PRAGMA user_version).
+# Never edit a released entry: add a new one instead.
+MIGRATIONS = [
+    [   # v1
+        """CREATE TABLE sessions (
+             token_hash TEXT PRIMARY KEY,
+             ip         TEXT NOT NULL,
+             ts_login   TEXT,
+             created    REAL NOT NULL,
+             expires    REAL NOT NULL,
+             last_seen  REAL)""",
+        "CREATE INDEX sessions_expires ON sessions(expires)",
+        """CREATE TABLE login_failures (
+             ip           TEXT PRIMARY KEY,
+             count        INTEGER NOT NULL,
+             locked_until REAL NOT NULL DEFAULT 0,
+             last_attempt REAL NOT NULL)""",
+        """CREATE TABLE login_events (
+             id       INTEGER PRIMARY KEY,
+             ts       REAL NOT NULL,
+             ip       TEXT NOT NULL,
+             ts_login TEXT,
+             success  INTEGER NOT NULL,
+             reason   TEXT)""",
+        """CREATE TABLE file_events (
+             id       INTEGER PRIMARY KEY,
+             ts       REAL NOT NULL,
+             action   TEXT NOT NULL,
+             path     TEXT NOT NULL,
+             new_path TEXT,
+             bytes    INTEGER,
+             ip       TEXT NOT NULL,
+             ts_login TEXT)""",
+        "CREATE INDEX file_events_ts ON file_events(ts)",
+    ],
+]
+FILE_ACTIONS = {"upload", "mkdir", "rename", "move", "delete", "download", "zip"}
+LOGIN_REASONS = {"ok", "wrong_password", "locked", "no_password_set"}
+SESSION_TOUCH_EVERY = 60  # write last_seen at most once a minute per session
+
+
+class Db:
+    """One SQLite connection shared by all request threads, guarded by a lock.
+    Every query is parameterised. Any SQLite or disk error becomes DbError."""
+
+    def __init__(self, path):
+        self.path = path
+        self.conn = None
+        self.error = None
+        self.lock = threading.RLock()
+
+    @property
+    def ok(self):
+        return self.conn is not None
+
+    def open(self):
+        try:
+            folder = os.path.dirname(self.path)
+            if folder:
+                os.makedirs(folder, exist_ok=True)
+            fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o600)  # create private, never world-readable
+            os.close(fd)
+            conn = sqlite3.connect(self.path, timeout=10, isolation_level=None, check_same_thread=False)
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA synchronous=NORMAL")
+            conn.execute("PRAGMA foreign_keys=ON")
+            conn.execute("PRAGMA busy_timeout=10000")
+            self.conn = conn
+            self.migrate()
+            self.error = None
+            log.info("Database %s ready (schema v%d)", self.path, self.version())
+        except (sqlite3.Error, OSError) as e:
+            self.error = str(e)
+            log.error("Can't open the database %s: %s. Sign-in is disabled until this is fixed.", self.path, e)
+            if self.conn is not None:
+                try:
+                    self.conn.close()
+                except sqlite3.Error:
+                    pass
+            self.conn = None
+        return self.ok
+
+    def version(self):
+        return self.conn.execute("PRAGMA user_version").fetchone()[0]
+
+    def migrate(self):
+        with self.lock:
+            current = self.version()
+            if current > len(MIGRATIONS):
+                raise sqlite3.DatabaseError(
+                    "database schema v%d is newer than this app (v%d)" % (current, len(MIGRATIONS)))
+            for v in range(current, len(MIGRATIONS)):
+                self.conn.execute("BEGIN IMMEDIATE")
+                try:
+                    for stmt in MIGRATIONS[v]:
+                        self.conn.execute(stmt)
+                    self.conn.execute("PRAGMA user_version=%d" % (v + 1))  # int, not user input
+                    self.conn.execute("COMMIT")
+                except BaseException:
+                    self.conn.execute("ROLLBACK")
+                    raise
+                log.info("Database upgraded to schema v%d", v + 1)
+
+    def _run(self, fn):
+        with self.lock:
+            if self.conn is None:
+                raise DbError(self.error or "database not open")
+            try:
+                return fn(self.conn)
+            except sqlite3.Error as e:
+                log.error("Database error: %s", e)
+                raise DbError(str(e))
+
+    def _tx(self, fn):
+        def run(c):
+            c.execute("BEGIN IMMEDIATE")
+            try:
+                out = fn(c)
+                c.execute("COMMIT")
+                return out
+            except BaseException:
+                c.execute("ROLLBACK")
+                raise
+        return self._run(run)
+
+    # -- sessions --
+    def session_add(self, token_hash, ip, ts_login, created, expires):
+        self._run(lambda c: c.execute(
+            "INSERT OR REPLACE INTO sessions (token_hash, ip, ts_login, created, expires, last_seen)"
+            " VALUES (?, ?, ?, ?, ?, ?)", (token_hash, ip, ts_login or None, created, expires, created)))
+
+    def session_get(self, token_hash):
+        """(expires, last_seen) or None."""
+        return self._run(lambda c: c.execute(
+            "SELECT expires, last_seen FROM sessions WHERE token_hash = ?", (token_hash,)).fetchone())
+
+    def session_touch(self, token_hash, now):
+        self._run(lambda c: c.execute(
+            "UPDATE sessions SET last_seen = ? WHERE token_hash = ?", (now, token_hash)))
+
+    def session_delete(self, token_hash):
+        return self._run(lambda c: c.execute(
+            "DELETE FROM sessions WHERE token_hash = ?", (token_hash,)).rowcount)
+
+    def session_delete_all(self):
+        return self._run(lambda c: c.execute("DELETE FROM sessions").rowcount)
+
+    def session_count(self, now=None):
+        if now is None:
+            return self._run(lambda c: c.execute("SELECT COUNT(*) FROM sessions").fetchone()[0])
+        return self._run(lambda c: c.execute(
+            "SELECT COUNT(*) FROM sessions WHERE expires > ?", (now,)).fetchone()[0])
+
+    def import_sessions(self, rows):
+        """rows: (token_hash, ip, created, expires). Only into an empty table."""
+        def run(c):
+            if c.execute("SELECT COUNT(*) FROM sessions").fetchone()[0]:
+                return 0
+            c.executemany(
+                "INSERT OR IGNORE INTO sessions (token_hash, ip, ts_login, created, expires, last_seen)"
+                " VALUES (?, ?, NULL, ?, ?, NULL)", rows)
+            return len(rows)
+        return self._tx(run)
+
+    # -- brute-force protection --
+    def failure_get(self, ip):
+        """(count, locked_until) or None."""
+        return self._run(lambda c: c.execute(
+            "SELECT count, locked_until FROM login_failures WHERE ip = ?", (ip,)).fetchone())
+
+    def failure_note(self, ip, now, lock_for):
+        """Add one failure; lock_for(count) gives the lockout length (0 = none).
+        Returns the new count. Read-modify-write in one transaction."""
+        def run(c):
+            row = c.execute("SELECT count, locked_until FROM login_failures WHERE ip = ?", (ip,)).fetchone()
+            count = (row[0] if row else 0) + 1
+            locked_until = row[1] if row else 0
+            secs = lock_for(count)
+            if secs:
+                locked_until = now + secs
+            c.execute("INSERT OR REPLACE INTO login_failures (ip, count, locked_until, last_attempt)"
+                      " VALUES (?, ?, ?, ?)", (ip, count, locked_until, now))
+            return count
+        return self._tx(run)
+
+    def failure_clear(self, ip):
+        self._run(lambda c: c.execute("DELETE FROM login_failures WHERE ip = ?", (ip,)))
+
+    # -- events --
+    def login_event(self, ts, ip, ts_login, success, reason):
+        assert reason in LOGIN_REASONS
+        self._run(lambda c: c.execute(
+            "INSERT INTO login_events (ts, ip, ts_login, success, reason) VALUES (?, ?, ?, ?, ?)",
+            (ts, ip, ts_login or None, 1 if success else 0, reason)))
+
+    def file_event(self, ts, action, path, new_path, nbytes, ip, ts_login):
+        assert action in FILE_ACTIONS
+        self._run(lambda c: c.execute(
+            "INSERT INTO file_events (ts, action, path, new_path, bytes, ip, ts_login)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?)", (ts, action, path, new_path, nbytes, ip, ts_login or None)))
+
+    def activity(self, limit, before_file=None, before_login=None, kinds=("file", "login")):
+        """Newest first, file and sign-in events merged by time.
+        Paging is per table by id (ids only grow), so the cursor holds one id per
+        table. Returns (items, (next_before_file, next_before_login) or None)."""
+        top = 2 ** 62
+        bf = top if before_file is None else before_file
+        bl = top if before_login is None else before_login
+
+        def run(c):
+            files, logins = [], []
+            if "file" in kinds:
+                files = [{"kind": "file", "id": r[0], "ts": r[1], "action": r[2], "path": r[3],
+                          "new_path": r[4], "bytes": r[5], "ip": r[6], "ts_login": r[7]}
+                         for r in c.execute(
+                             "SELECT id, ts, action, path, new_path, bytes, ip, ts_login FROM file_events"
+                             " WHERE id < ? ORDER BY id DESC LIMIT ?", (bf, limit))]
+            if "login" in kinds:
+                logins = [{"kind": "login", "id": r[0], "ts": r[1], "action": "sign-in", "ip": r[2],
+                           "ts_login": r[3], "success": bool(r[4]), "reason": r[5]}
+                          for r in c.execute(
+                              "SELECT id, ts, ip, ts_login, success, reason FROM login_events"
+                              " WHERE id < ? ORDER BY id DESC LIMIT ?", (bl, limit))]
+            items = sorted(files + logins, key=lambda i: (i["ts"], i["kind"] == "file", i["id"]), reverse=True)
+            page = items[:limit]
+            more = len(items) > limit or len(files) == limit or len(logins) == limit
+            if not more:
+                return page, None
+            nf = min([i["id"] for i in page if i["kind"] == "file"] or [bf])
+            nl = min([i["id"] for i in page if i["kind"] == "login"] or [bl])
+            return page, (nf, nl)
+        return self._run(run)
+
+    def prune(self, now, retention_days):
+        cutoff = now - retention_days * 86400
+        def run(c):
+            n = c.execute("DELETE FROM sessions WHERE expires <= ?", (now,)).rowcount
+            n += c.execute("DELETE FROM login_events WHERE ts < ?", (cutoff,)).rowcount
+            n += c.execute("DELETE FROM file_events WHERE ts < ?", (cutoff,)).rowcount
+            n += c.execute("DELETE FROM login_failures WHERE locked_until < ? AND last_attempt < ?",
+                           (now, now - FAILURE_FORGET)).rowcount
+            return n
+        n = self._tx(run)
+        try:  # keep the WAL file small on the microSD
+            self._run(lambda c: c.execute("PRAGMA wal_checkpoint(TRUNCATE)"))
+        except DbError:
+            pass
+        return n
+
+
+DB = None  # created in main()
+
+
+# --------------------------------------------------------------------------- #
+# Authentication: password check, sessions and brute-force lockout
+# --------------------------------------------------------------------------- #
+def _lockout_seconds(count):
+    """1 min after 5 wrong tries, doubling each time, max 1 hour (same as v1)."""
+    if count < 5:
+        return 0
+    return min(3600, 60 * 2 ** min(count - 5, 10))
+
+
+class Auth:
+    """Password check, sessions and brute-force lockout.
+    Sessions and failure counts live in the database, so they survive restarts."""
+
+    DB_DOWN = ("Sign-in is unavailable: PiFiles can't open its database. "
+               "On the Pi, run: pifiles-ctl applog")
+
+    def __init__(self, db):
+        self.db = db
         self.lock = threading.Lock()
-        self.sessions = {}      # sha256(token) -> {"exp": ts, "ip": str, "created": ts}
-        self.failures = {}      # ip -> [count, locked_until]
         self.record = None
         self.record_mtime = None
         self.load_record()
@@ -544,9 +838,7 @@ class Auth:
             self.record, self.record_mtime = rec, mtime
             if changed:  # password changed while running: sign everyone out
                 log.info("Password changed; signing out all sessions")
-                with self.lock:
-                    self.sessions.clear()
-                    self._save_sessions()
+                self.end_all()
         except (OSError, ValueError) as e:
             log.error("Can't read %s: %s", AUTH_FILE, e)
             self.record = None
@@ -557,93 +849,110 @@ class Auth:
 
     # -- sessions --
     def load_sessions(self):
+        """One-time upgrade from v1: import sessions.json into the database,
+        so everyone stays signed in, then rename it to sessions.json.migrated."""
+        if not os.path.exists(SESSION_FILE) or not self.db.ok:
+            return
         try:
             with open(SESSION_FILE) as f:
                 data = json.load(f)
             now = time.time()
-            self.sessions = {k: v for k, v in data.items() if v.get("exp", 0) > now}
-        except (OSError, ValueError):
-            self.sessions = {}
-
-    def _save_sessions(self):
+            rows = [(k, str(v.get("ip", "")), float(v.get("created", now)), float(v["exp"]))
+                    for k, v in data.items()
+                    if isinstance(v, dict) and re.fullmatch(r"[0-9a-f]{64}", k) and float(v.get("exp", 0)) > now]
+        except (OSError, ValueError, TypeError, KeyError) as e:
+            log.warning("Couldn't read old %s (%s); skipping the import", SESSION_FILE, e)
+            rows = None
         try:
-            os.makedirs(os.path.dirname(SESSION_FILE), exist_ok=True)
-            tmp = SESSION_FILE + ".tmp"
-            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-            with os.fdopen(fd, "w") as f:
-                json.dump(self.sessions, f)
-            os.replace(tmp, SESSION_FILE)
-        except OSError as e:
-            log.warning("Couldn't save sessions (%s); sign-ins last until restart", e)
+            if rows is not None:
+                n = self.db.import_sessions(rows)
+                log.info("Imported %d sign-in session(s) from %s", n, SESSION_FILE)
+            os.replace(SESSION_FILE, SESSION_FILE + ".migrated")
+        except (DbError, OSError) as e:
+            log.warning("Session import failed (%s); will retry next start", e)
 
-    def create_session(self, ip, remember):
+    def create_session(self, ip, remember, ts_login=""):
         token = secrets.token_urlsafe(32)
         ttl = SESSION_LONG if remember else SESSION_SHORT
-        with self.lock:
-            now = time.time()
-            self.sessions = {k: v for k, v in self.sessions.items() if v["exp"] > now}
-            self.sessions[_token_id(token)] = {"exp": now + ttl, "ip": str(ip), "created": now}
-            self._save_sessions()
+        now = time.time()
+        self.db.session_add(_token_id(token), str(ip), ts_login, now, now + ttl)  # DbError -> caller
         return token, ttl
 
     def check_session(self, token):
         if not token or not self.configured():
             return False
-        with self.lock:
-            s = self.sessions.get(_token_id(token))
-            if not s:
+        tid = _token_id(token)
+        try:
+            row = self.db.session_get(tid)
+            if not row:
                 return False
-            if s["exp"] <= time.time():
-                del self.sessions[_token_id(token)]
-                self._save_sessions()
+            now = time.time()
+            if row[0] <= now:
+                self.db.session_delete(tid)
                 return False
+            if row[1] is None or now - row[1] > SESSION_TOUCH_EVERY:
+                self.db.session_touch(tid, now)
             return True
+        except DbError:
+            return False
 
     def end_session(self, token):
-        with self.lock:
-            if token and self.sessions.pop(_token_id(token), None) is not None:
-                self._save_sessions()
+        if token:
+            try:
+                self.db.session_delete(_token_id(token))
+            except DbError:
+                pass
 
     def end_all(self):
-        with self.lock:
-            n = len(self.sessions)
-            self.sessions.clear()
-            self._save_sessions()
-        return n
+        try:
+            return self.db.session_delete_all()
+        except DbError:
+            return 0
 
     # -- brute-force protection --
     def locked_for(self, ip):
-        with self.lock:
-            f = self.failures.get(str(ip))
-            if f and f[1] > time.time():
-                return int(f[1] - time.time()) + 1
+        try:
+            f = self.db.failure_get(str(ip))
+        except DbError:
+            return 0
+        now = time.time()
+        if f and f[1] > now:
+            return int(f[1] - now) + 1
         return 0
 
     def note_failure(self, ip):
-        with self.lock:
-            f = self.failures.setdefault(str(ip), [0, 0])
-            f[0] += 1
-            if f[0] >= 5:
-                # 1 min after 5 wrong tries, doubling each time, max 1 hour
-                f[1] = time.time() + min(3600, 60 * 2 ** (f[0] - 5))
-            return f[0]
+        return self.db.failure_note(str(ip), time.time(), _lockout_seconds)
 
     def note_success(self, ip):
-        with self.lock:
-            self.failures.pop(str(ip), None)
+        self.db.failure_clear(str(ip))
 
-    def login(self, ip, password):
+    def _event(self, ip, ts_login, success, reason):
+        try:
+            self.db.login_event(time.time(), str(ip), ts_login, success, reason)
+        except DbError:
+            pass
+
+    def login(self, ip, password, ts_login=""):
         """Returns (ok, message)."""
         if not self.configured():
+            self._event(ip, ts_login, False, "no_password_set")
             return False, "No password is set yet. On the Pi, run: sudo pifiles-passwd"
+        if not self.db.ok:
+            return False, self.DB_DOWN
         wait = self.locked_for(ip)
         if wait:
+            self._event(ip, ts_login, False, "locked")
             return False, "Too many wrong passwords. Try again in %s." % _human_wait(wait)
-        if verify_password(password, self.record):
-            self.note_success(ip)
-            log.info("Sign-in OK from %s", ip)
-            return True, ""
-        n = self.note_failure(ip)
+        try:
+            if verify_password(password, self.record):
+                self.note_success(ip)
+                self._event(ip, ts_login, True, "ok")
+                log.info("Sign-in OK from %s", ip)
+                return True, ""
+            n = self.note_failure(ip)
+        except DbError:
+            return False, self.DB_DOWN
+        self._event(ip, ts_login, False, "wrong_password")
         log.warning("Wrong password from %s (%d in a row)", ip, n)
         time.sleep(1)  # slow down guessing
         wait = self.locked_for(ip)
@@ -657,6 +966,23 @@ def _human_wait(seconds):
     if seconds < 90:
         return "%d seconds" % seconds
     return "%d minutes" % ((seconds + 59) // 60)
+
+
+def housekeeping():
+    """Hourly: drop expired sessions, old history and stale failure counts,
+    and remove unfinished uploads left by a crash."""
+    cleanup_stale_uploads()
+    while True:
+        try:
+            if DB.ok:
+                n = DB.prune(time.time(), RETENTION_DAYS)
+                if n:
+                    log.info("Housekeeping removed %d old database row(s)", n)
+        except DbError:
+            pass
+        except Exception:  # never let housekeeping die
+            log.exception("Housekeeping failed")
+        time.sleep(HOUSEKEEPING_EVERY)
 
 
 AUTH = None  # created in main()
@@ -847,6 +1173,13 @@ class Handler(BaseHTTPRequestHandler):
     def signed_in(self):
         return AUTH.check_session(self.session_token())
 
+    def audit(self, action, path, new_path=None, nbytes=None):
+        """Record a file event. Never fails the request: the change already happened."""
+        try:
+            DB.file_event(time.time(), action, path, new_path, nbytes, str(self.real_ip()), self.ts_login())
+        except DbError:
+            log.warning("Couldn't record %s of /%s in the activity log", action, path)
+
     def guard(self, mutating):
         if not self.allowed_client():
             raise ApiError(HTTPStatus.FORBIDDEN, "PiFiles only accepts connections from your Tailscale network")
@@ -909,6 +1242,7 @@ class Handler(BaseHTTPRequestHandler):
             "/api/zip": self.api_zip,
             "/api/control/status": self.api_control_status,
             "/api/control/log": self.api_control_log,
+            "/api/activity": self.api_activity,
             "/doom": self.page_doom,
             "/doom/doom.wasm": self.doom_wasm,
         }, mutating=False)
@@ -991,14 +1325,17 @@ class Handler(BaseHTTPRequestHandler):
         if len(password) > 1024:
             raise ApiError(HTTPStatus.BAD_REQUEST, "Password too long")
         ip = self.real_ip()
-        ok, message = AUTH.login(ip, password)
+        ok, message = AUTH.login(ip, password, self.ts_login())
         if not ok:
             status = HTTPStatus.TOO_MANY_REQUESTS if AUTH.locked_for(ip) else HTTPStatus.UNAUTHORIZED
-            if not AUTH.configured():
+            if not AUTH.configured() or message == Auth.DB_DOWN:
                 status = HTTPStatus.SERVICE_UNAVAILABLE
             raise ApiError(status, message)
         remember = bool(data.get("remember"))
-        token, ttl = AUTH.create_session(ip, remember)
+        try:
+            token, ttl = AUTH.create_session(ip, remember, self.ts_login())
+        except DbError:
+            raise ApiError(HTTPStatus.SERVICE_UNAVAILABLE, Auth.DB_DOWN)
         self.send_json({"ok": True}, cookie=(token, ttl if remember else None))
 
     def api_logout(self):
@@ -1009,6 +1346,30 @@ class Handler(BaseHTTPRequestHandler):
         n = AUTH.end_all()
         log.info("Signed out all %d session(s), requested from %s", n, self.real_ip())
         self.send_json({"ok": True, "ended": n}, cookie=("", 0))
+
+    def api_activity(self):
+        """Recent file changes and sign-ins, newest first.
+        ?limit=1..500 (default 100)  &before=<next from the previous page>  &kind=file|login"""
+        try:
+            limit = max(1, min(500, int(self.q1("limit", "100") or 100)))
+        except ValueError:
+            raise ApiError(HTTPStatus.BAD_REQUEST, "limit must be a number")
+        before_file = before_login = None
+        before = self.q1("before")
+        if before:
+            m = re.fullmatch(r"(\d{1,19})\.(\d{1,19})", before)
+            if not m:
+                raise ApiError(HTTPStatus.BAD_REQUEST, "Bad 'before' value")
+            before_file, before_login = int(m.group(1)), int(m.group(2))
+        kind = self.q1("kind")
+        if kind not in ("", "file", "login"):
+            raise ApiError(HTTPStatus.BAD_REQUEST, "kind must be file or login")
+        try:
+            items, nxt = DB.activity(limit, before_file, before_login, (kind,) if kind else ("file", "login"))
+        except DbError:
+            raise ApiError(HTTPStatus.SERVICE_UNAVAILABLE, "The activity log is unavailable right now")
+        self.send_json({"items": items, "next": "%d.%d" % nxt if nxt else None,
+                        "retention_days": RETENTION_DAYS})
 
     def api_list(self):
         require_storage()
@@ -1080,6 +1441,8 @@ class Handler(BaseHTTPRequestHandler):
         length = max(0, end - start + 1)
         name = os.path.basename(real)
         disp = "attachment" if self.q1("download") == "1" else "inline"
+        if disp == "attachment" and start == 0 and self.command == "GET":
+            self.audit("download", rel_of(real), nbytes=size)  # once per download, not per range request
         self.send_response(status)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(length))
@@ -1119,6 +1482,8 @@ class Handler(BaseHTTPRequestHandler):
             zipname = (os.path.basename(targets[0]) or "files") + ".zip"
         else:
             zipname = (os.path.basename(base) or "files") + ".zip"
+        if self.command == "GET":
+            self.audit("zip", rel_of(targets[0]) if len(targets) == 1 else rel_of(base))
         self.send_response(HTTPStatus.OK)
         self.send_header("Content-Type", "application/zip")
         self.send_header("Content-Disposition",
@@ -1237,6 +1602,7 @@ class Handler(BaseHTTPRequestHandler):
                     os.remove(tmp)
                 except OSError:
                     pass
+        self.audit("upload", rel_of(dest), nbytes=length)
         self.send_json({"ok": True, "name": os.path.basename(dest), "path": rel_of(dest)},
                        HTTPStatus.CREATED)
 
@@ -1251,6 +1617,7 @@ class Handler(BaseHTTPRequestHandler):
         if os.path.lexists(dest):
             raise ApiError(HTTPStatus.CONFLICT, "'%s' already exists" % name)
         os.mkdir(dest)
+        self.audit("mkdir", rel_of(dest))
         self.send_json({"ok": True, "path": rel_of(dest)}, HTTPStatus.CREATED)
 
     def api_rename(self):
@@ -1266,6 +1633,7 @@ class Handler(BaseHTTPRequestHandler):
         if os.path.lexists(dest) and os.path.normcase(dest) != os.path.normcase(src):
             raise ApiError(HTTPStatus.CONFLICT, "'%s' already exists here" % name)
         os.rename(src, dest)
+        self.audit("rename", rel_of(src), rel_of(dest))
         self.send_json({"ok": True, "path": rel_of(dest)})
 
     def api_move(self):
@@ -1289,6 +1657,7 @@ class Handler(BaseHTTPRequestHandler):
                 continue
             dest = unique_path(os.path.join(dest_dir, os.path.basename(src)))
             shutil.move(src, dest)
+            self.audit("move", rel_of(src), rel_of(dest))
             moved += 1
         self.send_json({"ok": True, "moved": moved})
 
@@ -1306,6 +1675,7 @@ class Handler(BaseHTTPRequestHandler):
                 shutil.rmtree(src)
             else:
                 os.remove(src)
+            self.audit("delete", rel_of(src))
         self.send_json({"ok": True, "deleted": len(srcs)})
 
 
@@ -1380,7 +1750,7 @@ class Server(ThreadingHTTPServer):
 
 
 def main():
-    global AUTH, PAGE, DOOM_PAGE
+    global AUTH, DB, PAGE, DOOM_PAGE
     if len(sys.argv) > 1:
         if sys.argv[1] == "set-password":
             return set_password_cli()
@@ -1395,12 +1765,14 @@ def main():
     PAGE = build_page()
     if os.path.isfile(DOOM_HTML):
         DOOM_PAGE = build_page(DOOM_HTML, wasm=True)
-    AUTH = Auth()
+    DB = Db(DB_PATH)
+    DB.open()          # on failure: logged, app keeps running, sign-in refused
+    AUTH = Auth(DB)
     if not AUTH.configured():
         log.warning("No password set. Nobody can sign in until you run: sudo pifiles-passwd")
     if not storage_ready():
         log.warning("Storage %s is not mounted yet. The app will run and wait for it.", ROOT)
-    threading.Thread(target=cleanup_stale_uploads, daemon=True).start()
+    threading.Thread(target=housekeeping, daemon=True).start()
     host = HOST
     try:
         httpd = Server(host, PORT)
@@ -1649,6 +2021,22 @@ dialog::backdrop{background:rgba(10,10,12,.45);backdrop-filter:blur(2px)}
 .cp-done svg{width:40px;height:40px;color:var(--accent);margin-bottom:10px}
 .cp-done code{display:inline-block;font:13px var(--mono);background:var(--panel-2);padding:4px 8px;border-radius:6px;margin:6px 0}
 .meter{cursor:pointer;border-radius:8px}
+
+/* activity */
+#activity{width:min(1040px,calc(100vw - 24px));height:min(780px,calc(100vh - 24px));max-width:none;max-height:none}
+#activity[open]{display:flex;flex-direction:column}
+.act-body{flex:1;min-height:0;overflow:auto}
+.act-table{width:100%;border-collapse:collapse;font-size:13.5px}
+.act-table th{position:sticky;top:0;background:var(--panel);text-align:left;font-weight:600;color:var(--muted);font-size:12px;padding:9px 12px;border-bottom:1px solid var(--line);z-index:1}
+.act-table td{padding:9px 12px;border-bottom:1px solid var(--line);vertical-align:top}
+.act-table td.when{white-space:nowrap;color:var(--muted)}
+.act-table td.what{white-space:nowrap}
+.act-table td.path{word-break:break-word;font:12.5px var(--mono)}
+.act-table td.path .to{color:var(--muted)}
+.act-table td.who{color:var(--muted);font-size:12.5px;word-break:break-all}
+.act-table .pill{margin-left:0}
+.act-more{display:flex;justify-content:center;padding:14px}
+.act-empty{padding:40px 16px;text-align:center;color:var(--muted)}
 .banner .btn{margin-left:auto;height:30px}
 
 /* toasts */
@@ -1668,7 +2056,16 @@ dialog::backdrop{background:rgba(10,10,12,.45);backdrop-filter:blur(2px)}
   .label .sub:empty{display:block}
   .hide-sm{display:none}
   .uploads{right:12px;bottom:12px}
-  #preview,#control{width:100vw;height:100vh;height:100dvh;border-radius:0;border:0}
+  #preview,#control,#activity{width:100vw;height:100vh;height:100dvh;border-radius:0;border:0}
+  .act-table thead{display:none}
+  .act-table tr{display:grid;grid-template-columns:1fr auto;gap:2px 10px;padding:10px 12px;border-bottom:1px solid var(--line)}
+  .act-table td{border:0;padding:0}
+  .act-table td.what{grid-column:1;grid-row:1}
+  .act-table td.when{grid-column:2;grid-row:1;text-align:right}
+  .act-table td.path{grid-column:1 / -1}
+  .act-table td.who.ip{grid-column:1}
+  .act-table td.who.acct{grid-column:2;text-align:right}
+  .act-table td.blank{display:none}
   .cp-body{display:block;overflow:auto}
   .cp-side{border-right:0;border-bottom:1px solid var(--line)}
   .cp-log .logbox{min-height:360px}
@@ -1742,6 +2139,7 @@ dialog::backdrop{background:rgba(10,10,12,.45);backdrop-filter:blur(2px)}
 <dialog id="dlg"></dialog>
 <dialog id="preview"></dialog>
 <dialog id="control" aria-label="Drive and server"></dialog>
+<dialog id="activity" aria-label="Activity"></dialog>
 <div id="toasts"></div>
 <input type="file" id="file-input" multiple hidden>
 <input type="file" id="dir-input" webkitdirectory multiple hidden>
@@ -1805,6 +2203,7 @@ const I = {
   plug: P('<path d="M9 3v5M15 3v5M7 8h10v3a5 5 0 0 1-10 0zM12 16v5"/>'),
   server: P('<rect x="4" y="4" width="16" height="7" rx="1.5"/><rect x="4" y="13" width="16" height="7" rx="1.5"/><path d="M8 7.5h.01M8 16.5h.01"/>'),
   backup: P('<path d="M4 12a8 8 0 1 0 2.3-5.6"/><path d="M4 4v5h5M12 8v4l3 2"/>'),
+  activity: P('<path d="M3 12h4l3-8 4 16 3-8h4"/>'),
   devices: P('<rect x="2" y="5" width="14" height="10" rx="1.5"/><path d="M6 19h6M9 15v4"/><rect x="17" y="9" width="5" height="11" rx="1.2"/>'),
 };
 const ico = name => h('span', { html: I[name], class: 'i' }).firstChild;
@@ -1920,6 +2319,7 @@ function showLogin(message) {
   if ($('#dlg').open) $('#dlg').close();
   if ($('#preview').open) $('#preview').close();
   if ($('#control').open) $('#control').close();
+  if ($('#activity').open) $('#activity').close();
   $('#app').classList.add('hidden');
   $('#login').classList.remove('hidden');
   $('#login-err').textContent = message || '';
@@ -2221,6 +2621,7 @@ $('#account-btn').addEventListener('click', ev => {
     { el: h('div', { class: 'who' }, state.tsUser ? 'Signed in · ' + state.tsUser : 'Signed in to PiFiles',
         h('br'), state.https ? 'Secure HTTPS connection' : 'Connected over Tailscale') },
     { icon: 'drive', label: 'Drive & server', fn: openControl },
+    { icon: 'activity', label: 'Activity', fn: openActivity },
     '-',
     { icon: 'logout', label: 'Sign out', fn: signOut },
     { icon: 'devices', label: 'Sign out all devices', fn: signOutAll },
@@ -2503,6 +2904,70 @@ async function reconnect() {
 }
 
 /* ------------------------------------------------------------------ *
+ * Activity (file changes and sign-ins, from the database)
+ * ------------------------------------------------------------------ */
+const act = { kind: '', next: null, busy: false, gen: 0 };
+const ACT_LABEL = {
+  upload: ['Uploaded', 'on'], mkdir: ['New folder', 'on'], rename: ['Renamed', ''], move: ['Moved', ''],
+  delete: ['Deleted', 'bad'], download: ['Downloaded', ''], zip: ['Downloaded zip', ''],
+};
+const LOGIN_LABEL = { ok: ['Signed in', 'on'], wrong_password: ['Wrong password', 'warn'], locked: ['Locked out', 'bad'], no_password_set: ['No password set', 'bad'] };
+function openActivity() {
+  closeMenu();
+  const d = $('#activity');
+  const tab = (k, label) => h('button', { class: 'tab' + (act.kind === k ? ' on' : ''), dataset: { kind: k }, role: 'tab', onclick: () => { act.kind = k; openActivity(); } }, label);
+  d.replaceChildren(
+    h('div', { class: 'pv-head' },
+      h('div', { class: 't' }, 'Activity', h('small', {}, 'File changes and sign-ins, newest first')),
+      h('button', { class: 'icon-btn', 'aria-label': 'Close', html: I.x, onclick: () => d.close() })),
+    h('div', { class: 'tabs', role: 'tablist' }, tab('', 'All'), tab('file', 'Files'), tab('login', 'Sign-ins')),
+    h('div', { class: 'act-body', id: 'act-body' },
+      h('table', { class: 'act-table' },
+        h('thead', {}, h('tr', {}, h('th', {}, 'Time'), h('th', {}, 'Action'), h('th', {}, 'Path'), h('th', {}, 'Device'), h('th', {}, 'Tailscale account'))),
+        h('tbody', { id: 'act-rows' })),
+      h('div', { class: 'act-more', id: 'act-more' }, h('span', { class: 'muted' }, 'Loading…'))));
+  if (!d.open) d.showModal();
+  act.next = null; act.busy = false; act.gen++;
+  loadActivity();
+}
+function actRow(e) {
+  let label, cls, path;
+  if (e.kind === 'login') {
+    [label, cls] = LOGIN_LABEL[e.reason] || [e.success ? 'Signed in' : 'Sign-in failed', e.success ? 'on' : 'bad'];
+    path = null;
+  } else {
+    [label, cls] = ACT_LABEL[e.action] || [e.action, ''];
+    path = [ '/' + e.path, e.new_path != null ? h('span', { class: 'to' }, ' → /' + e.new_path) : null,
+      e.bytes != null ? h('span', { class: 'to' }, '  ' + fmtSize(e.bytes)) : null ];
+  }
+  return h('tr', {},
+    h('td', { class: 'when', title: dfFull.format(new Date(e.ts * 1000)) }, fmtDate(e.ts) + (new Date(e.ts * 1000).toDateString() === new Date().toDateString() ? '' : ' ' + dfToday.format(new Date(e.ts * 1000)))),
+    h('td', { class: 'what' }, h('span', { class: 'pill ' + cls }, label)),
+    h('td', { class: 'path' + (path ? '' : ' blank') }, path || h('span', { class: 'to' }, '—')),
+    h('td', { class: 'who ip' }, e.ip),
+    h('td', { class: 'who acct' + (e.ts_login ? '' : ' blank') }, e.ts_login || '—'));
+}
+async function loadActivity() {
+  if (act.busy) return;
+  act.busy = true;
+  const gen = act.gen, more = $('#act-more');
+  try {
+    const q = { limit: 100 };
+    if (act.kind) q.kind = act.kind;
+    if (act.next) q.before = act.next;
+    const r = await api('GET', '/api/activity?' + qs(q));
+    const rows = $('#act-rows'); if (!rows || gen !== act.gen) return;
+    rows.append(...r.items.map(actRow));
+    act.next = r.next;
+    if (!rows.children.length) more.replaceChildren(h('div', { class: 'act-empty' }, 'Nothing yet. Uploads, changes and sign-ins will show up here.'));
+    else if (r.next) more.replaceChildren(h('button', { class: 'btn', onclick: loadActivity }, 'Load more'));
+    else more.replaceChildren(h('span', { class: 'muted' }, `That's everything from the last ${r.retention_days} days.`));
+  } catch (e) {
+    if (e.status !== 401 && more && gen === act.gen) more.replaceChildren(h('span', { class: 'muted' }, e.message));
+  } finally { if (gen === act.gen) act.busy = false; }
+}
+
+/* ------------------------------------------------------------------ *
  * Uploads
  * ------------------------------------------------------------------ */
 const up = { items: [], active: 0, max: 2, collapsed: false };
@@ -2710,7 +3175,7 @@ for (const b of $$('#selbar [data-act]')) {
   b.addEventListener('click', ACT[b.dataset.act]);
 }
 document.addEventListener('keydown', ev => {
-  if (!state.signedIn || $('#dlg').open || $('#preview').open || $('#control').open) return;
+  if (!state.signedIn || $('#dlg').open || $('#preview').open || $('#control').open || $('#activity').open) return;
   const typing = /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement.tagName) && document.activeElement.type !== 'checkbox';
   if (typing) return;
   if (ev.key === 'Escape') { closeMenu(); if (state.sel.size) { state.sel.clear(); render(); } }
@@ -2937,6 +3402,7 @@ pifiles-ctl - one place to control PiFiles and its USB drive.
   pifiles-ctl passwd               change the PiFiles password
   pifiles-ctl log [N]              show the command log (last N lines)
   pifiles-ctl applog [N]           show the app's own log
+  pifiles-ctl db                   database summary: table sizes, last 10 file events (read-only)
   pifiles-ctl --dry-run ACTION     print the commands without running them
 
 Every action prints each command before it runs and records it, with its
@@ -2964,7 +3430,7 @@ APP_UNIT = "pifiles.service"
 LOG_MAX = 1_000_000
 
 ROOT_ACTIONS = {"mount", "eject", "start", "stop", "restart", "off",
-                "boot-on", "boot-off", "backup", "passwd", "log", "applog"}
+                "boot-on", "boot-off", "backup", "passwd", "log", "applog", "db"}
 WEB_ACTIONS = {"status", "mount", "eject", "off", "stop", "restart", "backup", "log", "applog"}
 
 
@@ -2986,6 +3452,8 @@ CONF = load_conf()
 ROOT = os.path.normpath(CONF.get("PIFILES_ROOT") or "/srv/files")
 PORT = CONF.get("PIFILES_PORT") or "8000"
 PUBLIC_URL = CONF.get("PIFILES_PUBLIC_URL") or ""
+APP_USER = CONF.get("PIFILES_USER") or ""
+DB_PATH = CONF.get("PIFILES_DB") or "/var/lib/pifiles/pifiles.db"
 DRY = False
 WEB = False
 SOURCE = "terminal"
@@ -3182,10 +3650,25 @@ def status():
     st["app"], st["app_boot"] = app_state()
     st["backup_configured"] = os.path.exists(BACKUP_BIN)
     st["backup_last"] = last_backup() if st["backup_configured"] else ""
+    st["db_path"] = DB_PATH
+    st["db_bytes"] = db_size()
     st["host"] = socket.gethostname()
     st["port"] = PORT
     st["url"] = PUBLIC_URL
     return st
+
+
+def db_size():
+    """Database size on the microSD, including its WAL side files. None if missing."""
+    if not os.path.exists(DB_PATH):
+        return None
+    total = 0
+    for suffix in ("", "-wal", "-shm"):
+        try:
+            total += os.path.getsize(DB_PATH + suffix)
+        except OSError:
+            pass
+    return total
 
 
 def human(n):
@@ -3218,6 +3701,8 @@ def print_status(st, url=True):
         print("  Open   : " + (PUBLIC_URL or "http://%s:%s" % (ts_name(), st["port"])))
     if st["backup_configured"]:
         print("  Backup : " + (st["backup_last"] or "no backup has run yet"))
+    if st.get("db_bytes") is not None:
+        print("  DB     : %s  %s" % (human(st["db_bytes"]), c("2", st["db_path"])))
 
 
 # --------------------------------------------------------------------------- #
@@ -3383,6 +3868,48 @@ def a_applog(n=150):
     print(out or "(no app log entries)", flush=True)
 
 
+# Runs as the app user (who owns the database), never as root: a root-owned
+# -shm/-wal side file would stop the app from opening its own database.
+# mode=ro: this never changes anything.
+DB_REPORT = r"""
+import os, sqlite3, sys, time
+path = sys.argv[1]
+c = sqlite3.connect("file:%s?mode=ro" % path, uri=True, timeout=5)
+print("Schema version : %d" % c.execute("PRAGMA user_version").fetchone()[0])
+print("Journal mode   : %s" % c.execute("PRAGMA journal_mode").fetchone()[0])
+print()
+print("  %-16s %8s" % ("table", "rows"))
+for (t,) in c.execute("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name"):
+    print("  %-16s %8d" % (t, c.execute('SELECT COUNT(*) FROM "%s"' % t.replace('"', '""')).fetchone()[0]))
+now = time.time()
+print("  (%d session(s) still valid)" % c.execute("SELECT COUNT(*) FROM sessions WHERE expires > ?", (now,)).fetchone()[0])
+print()
+print("Last 10 file events:")
+rows = c.execute("SELECT ts, action, path, new_path, ip, ts_login FROM file_events ORDER BY id DESC LIMIT 10").fetchall()
+for ts, action, p, new, ip, who in rows:
+    print("  %s  %-8s /%s%s  %s%s" % (time.strftime("%Y-%m-%d %H:%M", time.localtime(ts)), action, p,
+                                       " -> /" + new if new else "", ip, " (" + who + ")" if who else ""))
+if not rows:
+    print("  (none yet)")
+"""
+
+
+def a_db():
+    size = db_size()
+    if size is None:
+        raise Fail("No database at %s yet. It is created when the app starts." % DB_PATH)
+    print("Database       : %s (%s, on the microSD)" % (DB_PATH, human(size)))
+    cmd = [sys.executable, "-I", "-c", DB_REPORT, DB_PATH]
+    if os.geteuid() == 0 and APP_USER and APP_USER != "root":
+        cmd = ["runuser", "-u", APP_USER, "--"] + cmd
+    print(c("2", "$ %spython3 -I -c <read-only report> %s" % (
+        "runuser -u " + APP_USER + " -- " if cmd[0] == "runuser" else "", DB_PATH)), flush=True)
+    if DRY:
+        return
+    if subprocess.call(cmd) != 0:
+        raise Fail("Couldn't read the database.")
+
+
 ACTIONS = {
     "mount": ("Mount drive", a_mount),
     "eject": ("Eject drive", a_eject),
@@ -3473,6 +4000,7 @@ def menu():
         ("9", "passwd", "Change password"),
         ("10", "log", "Show command log"),
         ("11", "applog", "Show app log"),
+        ("12", "db", "Database summary (read-only)"),
     ]
     me = os.path.realpath(__file__)
     while True:
@@ -3557,6 +4085,13 @@ def main():
     if action == "applog":
         a_applog(n or 150)
         return 0
+    if action == "db":
+        try:
+            a_db()
+        except Fail as e:
+            print(c("31", "✗ " + str(e)))
+            return 1
+        return 0
     return perform(action)
 
 
@@ -3583,6 +4118,9 @@ PIFILES_ALLOWED_USERS=
 PIFILES_PUBLIC_URL=
 PIFILES_AUTH_FILE=$CONF_DIR/auth.json
 PIFILES_USER=$ME
+# Database (SQLite, on the microSD) and how long activity history is kept
+PIFILES_DB=/var/lib/pifiles/pifiles.db
+PIFILES_RETENTION_DAYS=180
 # Extra host names allowed in the address bar (comma-separated), if you use any:
 PIFILES_EXTRA_HOSTS=
 EOF
