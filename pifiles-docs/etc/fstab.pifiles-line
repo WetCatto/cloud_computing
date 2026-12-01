@@ -1,0 +1,5 @@
+# The line setup-pifiles.sh adds to /etc/fstab (the rest of fstab is untouched).
+UUID=1a2b3c4d-0000-4000-8000-123456789abc  /srv/files  ext4  defaults,noatime,nofail,x-systemd.device-timeout=10s  0  2
+
+# Optional, to show the drive in the File Manager sidebar, the options become:
+# defaults,noatime,nofail,x-gvfs-show,x-gvfs-name=PiFiles,x-systemd.device-timeout=10s

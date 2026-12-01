@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# Nightly backup created by setup-pifiles.sh
+SRC=/srv/files
+DEST=/mnt/backup
+ALLOW_ROOT=0
+set -euo pipefail
+log() { echo "$(date '+%F %T') $*"; }
+
+mountpoint -q "$SRC" || { log "source $SRC not mounted, skipping"; exit 1; }
+[[ -d $DEST ]]       || { log "destination $DEST missing, skipping"; exit 1; }
+if [[ $ALLOW_ROOT != 1 && "$(stat -c %d "$DEST")" == "$(stat -c %d /)" ]]; then
+  log "backup drive not mounted at $DEST, skipping (won't fill the microSD)"; exit 1
+fi
+
+stamp="$(date +%F)"
+mkdir -p "$DEST/current" "$DEST/_changed"
+# Mirror into current/. Deleted or overwritten files are moved into
+# _changed/<date>/ instead of being lost, and kept for 30 days.
+rsync -a --delete --exclude 'lost+found' --exclude '.pifiles-upload-*' \
+  --backup --backup-dir="$DEST/_changed/$stamp" "$SRC/" "$DEST/current/"
+find "$DEST/_changed" -mindepth 1 -maxdepth 1 -type d -mtime +30 -exec rm -rf {} +
+log "backup ok"

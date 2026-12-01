@@ -1,0 +1,9 @@
+[Unit]
+Description=PiFiles drive & server control action
+
+[Service]
+ExecStart=/usr/bin/python3 -I /usr/local/bin/pifiles-ctl --socket
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+RuntimeMaxSec=300

@@ -1,0 +1,151 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<meta name="theme-color" content="#0b0b0c">
+<meta name="referrer" content="no-referrer">
+<title>PiFiles · DOOM</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23b3201f'/%3E%3Cpath d='M9 22V10h5a6 6 0 0 1 0 12zM13 14v4h1a2 2 0 0 0 0-4z' fill='white'/%3E%3C/svg%3E">
+<style>
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;background:#0b0b0c;color:#d8d4cc;font:14px/1.4 ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;overflow:hidden;-webkit-tap-highlight-color:transparent;-webkit-user-select:none;user-select:none;touch-action:manipulation}
+.bar{position:fixed;top:0;left:0;right:0;display:flex;align-items:center;gap:12px;padding:10px 14px;z-index:5;background:linear-gradient(#0b0b0cee,#0b0b0c00)}
+.bar a{color:#d8d4cc;text-decoration:none;display:inline-flex;align-items:center;gap:6px;padding:6px 10px;border-radius:8px;border:1px solid #2b2a28;background:#141414}
+.bar a:hover{background:#1e1d1c}
+.bar .t{font-weight:700;letter-spacing:.14em;color:#e2402b;font-size:13px}
+.bar .help{margin-left:auto;color:#8b877f;font-size:12.5px}
+.bar kbd{font:11.5px ui-monospace,Menlo,monospace;background:#1c1b1a;border:1px solid #33312e;border-bottom-width:2px;border-radius:5px;padding:1px 5px;color:#cfcac0}
+.stage{position:fixed;inset:0;display:grid;place-items:center;padding:52px 10px 10px}
+canvas{width:min(100%,calc((100vh - 70px) * 4 / 3));height:auto;aspect-ratio:4/3;image-rendering:pixelated;image-rendering:crisp-edges;background:#000;border-radius:6px;box-shadow:0 0 0 1px #222,0 20px 60px #000}
+.start{position:fixed;inset:0;display:grid;place-items:center;z-index:6;background:#0b0b0cd9;cursor:pointer;text-align:center}
+.start b{display:block;font-size:42px;letter-spacing:.3em;color:#e2402b;margin-bottom:8px;text-shadow:0 2px 0 #5a0d0b}
+.start span{color:#a7a39a}
+.start small{display:block;margin-top:14px;color:#6f6b64;max-width:420px;padding:0 20px}
+.msg{color:#e2402b}
+.hidden{display:none!important}
+.pad{position:fixed;left:0;right:0;bottom:0;display:none;justify-content:space-between;align-items:flex-end;padding:0 14px calc(14px + env(safe-area-inset-bottom));z-index:4;pointer-events:none}
+.pad .grp{display:grid;gap:8px;pointer-events:auto}
+.dpad{grid-template-columns:repeat(3,56px);grid-template-rows:repeat(3,56px)}
+.acts{grid-template-columns:repeat(2,64px)}
+.pad button{border:1px solid #3a3835;background:#1a1918cc;color:#e6e1d8;border-radius:14px;font:600 13px ui-sans-serif,system-ui,sans-serif;touch-action:none}
+.pad button.on{background:#e2402b;border-color:#e2402b;color:#fff}
+.pad .fire{grid-column:span 2;height:64px;background:#5a1410cc;border-color:#8e221b}
+.pad .sm{height:44px;font-size:12px}
+.up{grid-column:2}.lf{grid-column:1;grid-row:2}.rt{grid-column:3;grid-row:2}.dn{grid-column:2;grid-row:3}
+@media (pointer:coarse){.pad{display:flex}.bar .help{display:none}canvas{width:min(100%,calc((100vh - 250px) * 4 / 3))}.stage{place-items:start center;padding-top:60px}}
+</style>
+</head>
+<body>
+<div class="bar">
+  <a href="/" id="back">&larr; PiFiles</a>
+  <span class="t">DOOM</span>
+  <span class="help"><kbd>&uarr;</kbd><kbd>&darr;</kbd><kbd>&larr;</kbd><kbd>&rarr;</kbd> move &nbsp; <kbd>Ctrl</kbd> fire &nbsp; <kbd>Space</kbd> open &nbsp; <kbd>Shift</kbd> run &nbsp; <kbd>,</kbd><kbd>.</kbd> strafe &nbsp; <kbd>1</kbd>-<kbd>7</kbd> weapons &nbsp; <kbd>Esc</kbd> menu</span>
+</div>
+<div class="stage"><canvas id="screen" width="640" height="400"></canvas></div>
+<div class="start" id="start">
+  <div>
+    <b>DOOM</b>
+    <span id="start-text">Click or tap to play</span>
+    <small>Shareware episode 1, Knee-Deep in the Dead. The original DOOM engine compiled to WebAssembly, running in your browser. No sound in this port.</small>
+  </div>
+</div>
+<div class="pad" id="pad">
+  <div class="grp dpad">
+    <button class="up" data-k="173" aria-label="Forward">&#9650;</button>
+    <button class="lf" data-k="172" aria-label="Turn left">&#9664;</button>
+    <button class="rt" data-k="174" aria-label="Turn right">&#9654;</button>
+    <button class="dn" data-k="175" aria-label="Back">&#9660;</button>
+  </div>
+  <div class="grp acts">
+    <button class="sm" data-k="27">Menu</button>
+    <button class="sm" data-k="13">Enter</button>
+    <button class="sm" data-k="32">Use</button>
+    <button class="sm" data-k="121">Y</button>
+    <button class="fire" data-k="157">FIRE</button>
+  </div>
+</div>
+<script>
+'use strict';
+const canvas = document.getElementById('screen');
+const ctx = canvas.getContext('2d');
+const W = 640, H = 400;
+const memory = new WebAssembly.Memory({ initial: 108 });
+let game = null, started = false;
+
+// Browser key -> DOOM key code
+function doomKey(ev) {
+  const map = { 8: 127, 9: 9, 13: 13, 16: 182, 17: 157, 18: 184, 27: 27, 32: 32,
+    37: 172, 38: 173, 39: 174, 40: 175, 188: 44, 190: 46, 189: 45, 187: 61 };
+  const c = ev.keyCode;
+  if (c in map) return map[c];
+  if (c >= 65 && c <= 90) return c + 32;
+  if (c >= 48 && c <= 57) return c;
+  if (c >= 112 && c <= 123) return c + 75;
+  return 0;
+}
+function send(down, key) { if (game && key) game.exports.add_browser_event(down ? 0 : 1, key); }
+
+function draw(ptr) {
+  const px = new Uint8ClampedArray(memory.buffer, ptr, W * H * 4);
+  ctx.putImageData(new ImageData(px, W, H), 0, 0);
+}
+const quiet = () => {};
+
+async function start() {
+  if (started) return;
+  started = true;
+  const label = document.getElementById('start-text');
+  label.textContent = 'Loading DOOM…';
+  try {
+    const imports = {
+      js: {
+        js_console_log: quiet, js_stdout: quiet,
+        js_stderr: quiet,
+        js_draw_screen: draw,
+        js_milliseconds_since_start: () => performance.now(),
+      },
+      env: { memory },
+    };
+    const res = await fetch('/doom/doom.wasm', { credentials: 'same-origin' });
+    if (res.status === 401) { location.href = '/'; return; }
+    if (!res.ok) throw new Error(res.status === 404
+      ? "DOOM isn't installed on this Pi. Re-run setup-pifiles.sh with --keep-data to download it."
+      : 'Error ' + res.status);
+    const { instance } = await WebAssembly.instantiateStreaming(res, imports);
+    game = instance;
+    game.exports.main();
+    const loop = () => { game.exports.doom_loop_step(); requestAnimationFrame(loop); };
+    requestAnimationFrame(loop);
+    document.getElementById('start').classList.add('hidden');
+  } catch (e) {
+    started = false;
+    label.textContent = e.message || String(e);
+    label.className = 'msg';
+  }
+}
+document.getElementById('start').addEventListener('click', start);
+
+const PASS = new Set(['F5', 'F11', 'F12']);
+window.addEventListener('keydown', ev => {
+  if (!game) { if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); start(); } return; }
+  if (PASS.has(ev.key) || ((ev.ctrlKey || ev.metaKey) && (ev.key === 'r' || ev.key === 'w'))) return;
+  ev.preventDefault();
+  if (!ev.repeat) send(true, doomKey(ev));
+});
+window.addEventListener('keyup', ev => { if (game) { ev.preventDefault(); send(false, doomKey(ev)); } });
+window.addEventListener('blur', () => { for (const k of [172, 173, 174, 175, 157, 182, 32]) send(false, k); });
+
+// Touch controls
+for (const b of document.querySelectorAll('#pad button')) {
+  const k = Number(b.dataset.k);
+  const down = ev => { ev.preventDefault(); if (!game) { start(); return; } b.classList.add('on'); b.setPointerCapture(ev.pointerId); send(true, k); };
+  const up = ev => { ev.preventDefault(); if (!b.classList.contains('on')) return; b.classList.remove('on'); send(false, k); };
+  b.addEventListener('pointerdown', down);
+  b.addEventListener('pointerup', up);
+  b.addEventListener('pointercancel', up);
+  b.addEventListener('contextmenu', ev => ev.preventDefault());
+}
+</script>
+</body>
+</html>

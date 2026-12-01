@@ -1,0 +1,1 @@
+30 2 * * * root /usr/local/bin/pifiles-backup >> /var/log/pifiles-backup.log 2>&1

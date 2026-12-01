@@ -1,0 +1,13 @@
+[Unit]
+Description=PiFiles drive & server controls (socket)
+
+[Socket]
+ListenStream=/run/pifiles-ctl.sock
+SocketUser=root
+SocketGroup=pi
+SocketMode=0660
+Accept=yes
+MaxConnections=8
+
+[Install]
+WantedBy=sockets.target

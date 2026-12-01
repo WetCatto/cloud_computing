@@ -1,0 +1,42 @@
+[Unit]
+Description=PiFiles - private file storage web app
+After=network-online.target tailscaled.service srv-files.mount
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=pi
+Group=pi
+EnvironmentFile=/etc/pifiles/pifiles.conf
+ExecStart=/usr/bin/python3 -I /opt/pifiles/server.py
+Restart=always
+RestartSec=3
+# Sign-in sessions live here, on the microSD
+StateDirectory=pifiles
+StateDirectoryMode=0700
+UMask=0022
+
+# --- Lock-down: the app can write ONLY to the storage drive and its state dir
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=-/srv/files
+ProtectHome=read-only
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+AmbientCapabilities=
+
+[Install]
+WantedBy=multi-user.target

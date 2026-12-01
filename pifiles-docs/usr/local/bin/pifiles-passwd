@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# Set or change the PiFiles password. Signs out every device.
+set -euo pipefail
+[[ $EUID -eq 0 ]] || exec sudo "$0" "$@"
+set -a; . /etc/pifiles/pifiles.conf; set +a
+python3 -I /opt/pifiles/server.py set-password
+chown root:"$PIFILES_USER" "$PIFILES_AUTH_FILE"
+chmod 640 "$PIFILES_AUTH_FILE"
+echo "Done. Every device has been signed out and needs the new password."

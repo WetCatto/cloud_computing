@@ -1,0 +1,640 @@
+#!/usr/bin/env python3
+"""
+pifiles-ctl - one place to control PiFiles and its USB drive.
+
+  pifiles-ctl                      open the menu
+  pifiles-ctl status [--json]      show drive and app status
+  pifiles-ctl mount                mount the USB drive
+  pifiles-ctl eject                unmount + power off the drive (safe to unplug)
+  pifiles-ctl start | stop | restart     control the web app
+  pifiles-ctl off                  stop the app AND eject the drive
+  pifiles-ctl boot-on | boot-off   start the app automatically at boot, or not
+  pifiles-ctl backup               run the backup now (if set up)
+  pifiles-ctl passwd               change the PiFiles password
+  pifiles-ctl log [N]              show the command log (last N lines)
+  pifiles-ctl applog [N]           show the app's own log
+  pifiles-ctl --dry-run ACTION     print the commands without running them
+
+Every action prints each command before it runs and records it, with its
+output, in /var/log/pifiles-ctl.log. The PiFiles web page uses this same tool
+(through a private socket, with a fixed list of allowed actions), so actions
+from the browser and from the terminal appear in the same log.
+"""
+
+import ipaddress
+import json
+import os
+import shlex
+import shutil
+import socket
+import subprocess
+import sys
+import time
+
+CONF_FILE = os.environ.get("PIFILES_CONF", "/etc/pifiles/pifiles.conf")
+LOG_FILE = os.environ.get("PIFILES_CTL_LOG", "/var/log/pifiles-ctl.log")
+BACKUP_LOG = "/var/log/pifiles-backup.log"
+BACKUP_BIN = "/usr/local/bin/pifiles-backup"
+PASSWD_BIN = "/usr/local/bin/pifiles-passwd"
+APP_UNIT = "pifiles.service"
+LOG_MAX = 1_000_000
+
+ROOT_ACTIONS = {"mount", "eject", "start", "stop", "restart", "off",
+                "boot-on", "boot-off", "backup", "passwd", "log", "applog"}
+WEB_ACTIONS = {"status", "mount", "eject", "off", "stop", "restart", "backup", "log", "applog"}
+
+
+def load_conf():
+    conf = {"PIFILES_ROOT": "/srv/files", "PIFILES_PORT": "8000"}
+    try:
+        with open(CONF_FILE) as f:
+            for line in f:
+                line = line.strip()
+                if line and not line.startswith("#") and "=" in line:
+                    k, v = line.split("=", 1)
+                    conf[k.strip()] = v.strip().strip("\"'")
+    except OSError:
+        pass
+    return conf
+
+
+CONF = load_conf()
+ROOT = os.path.normpath(CONF.get("PIFILES_ROOT") or "/srv/files")
+PORT = CONF.get("PIFILES_PORT") or "8000"
+PUBLIC_URL = CONF.get("PIFILES_PUBLIC_URL") or ""
+DRY = False
+WEB = False
+SOURCE = "terminal"
+COLOR = sys.stdout.isatty()
+
+
+class Fail(Exception):
+    pass
+
+
+# --------------------------------------------------------------------------- #
+# Output + command log
+# --------------------------------------------------------------------------- #
+def c(code, text):
+    return "\033[%sm%s\033[0m" % (code, text) if COLOR else text
+
+
+class CommandLog:
+    def __init__(self):
+        self.fh = None
+        self.failed = False
+
+    def write(self, text):
+        if self.failed or os.geteuid() != 0 or DRY:
+            return
+        try:
+            if self.fh is None:
+                if os.path.exists(LOG_FILE) and os.path.getsize(LOG_FILE) > LOG_MAX:
+                    os.replace(LOG_FILE, LOG_FILE + ".1")
+                fd = os.open(LOG_FILE, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o640)
+                self.fh = os.fdopen(fd, "a", buffering=1)
+            ts = time.strftime("%Y-%m-%d %H:%M:%S")
+            for line in (text.splitlines() or [""]):
+                self.fh.write("%s  %s\n" % (ts, line))
+        except OSError:
+            self.failed = True
+
+
+LOG = CommandLog()
+
+
+def say(text, log=True):
+    print(text, flush=True)
+    if log:
+        LOG.write(text)
+
+
+def ok(text):
+    print(c("32", "✓ " + text), flush=True)
+    LOG.write("✓ " + text)
+
+
+def warn(text):
+    print(c("33", "! " + text), flush=True)
+    LOG.write("! " + text)
+
+
+def run(cmd, log=True, timeout=180):
+    """Print the command, run it, print + log its output. Returns (code, output)."""
+    shown = "$ " + (cmd if isinstance(cmd, str) else shlex.join(cmd))
+    print(c("36", shown), flush=True)
+    if log:
+        LOG.write(shown)
+    if DRY:
+        return 0, ""
+    try:
+        r = subprocess.run(cmd, shell=isinstance(cmd, str), stdout=subprocess.PIPE,
+                           stderr=subprocess.STDOUT, text=True, timeout=timeout)
+        code, out = r.returncode, r.stdout.rstrip()
+    except FileNotFoundError:
+        code, out = 127, "command not found: " + (cmd if isinstance(cmd, str) else cmd[0])
+    except subprocess.TimeoutExpired:
+        code, out = 124, "timed out after %ds" % timeout
+    if out:
+        indented = "\n".join("    " + x for x in out.splitlines())
+        print(c("2", indented), flush=True)
+        if log:
+            LOG.write(indented)
+    if code != 0:
+        print(c("31", "    (exit code %d)" % code), flush=True)
+        if log:
+            LOG.write("    (exit code %d)" % code)
+    return code, out
+
+
+def quiet(cmd):
+    try:
+        return subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                              text=True, timeout=10).stdout.strip()
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+
+
+# --------------------------------------------------------------------------- #
+# Status
+# --------------------------------------------------------------------------- #
+def drive_uuid():
+    try:
+        with open("/etc/fstab") as f:
+            for line in f:
+                fld = line.split()
+                if len(fld) >= 2 and not fld[0].startswith("#") \
+                        and os.path.normpath(fld[1]) == ROOT and fld[0].startswith("UUID="):
+                    return fld[0][5:]
+    except OSError:
+        pass
+    return None
+
+
+def partition():
+    u = drive_uuid()
+    if not u:
+        return None
+    p = "/dev/disk/by-uuid/" + u
+    return os.path.realpath(p) if os.path.exists(p) else None
+
+
+def parent_disk(part):
+    if not part:
+        return None
+    sysp = os.path.realpath("/sys/class/block/" + os.path.basename(part))
+    parent = os.path.basename(os.path.dirname(sysp))
+    return parent if os.path.isdir("/sys/block/" + parent) else None
+
+
+def mounted_source():
+    try:
+        with open("/proc/self/mountinfo") as f:
+            for line in f:
+                pre, _, post = line.partition(" - ")
+                fields = pre.split()
+                mp = fields[4].encode().decode("unicode_escape")
+                if os.path.normpath(mp) == ROOT:
+                    return post.split()[1]
+    except (OSError, IndexError, UnicodeDecodeError):
+        pass
+    return None
+
+
+def read_sys(path):
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def app_state():
+    return quiet(["systemctl", "is-active", APP_UNIT]) or "unknown", \
+        quiet(["systemctl", "is-enabled", APP_UNIT]) or "unknown"
+
+
+def ts_name():
+    out = quiet(["tailscale", "status", "--json"])
+    try:
+        return json.loads(out)["Self"]["DNSName"].split(".")[0] or socket.gethostname()
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return socket.gethostname()
+
+
+def last_backup():
+    try:
+        with open(BACKUP_LOG, "rb") as f:
+            f.seek(0, 2)
+            f.seek(max(0, f.tell() - 4096))
+            lines = f.read().decode(errors="replace").strip().splitlines()
+        return lines[-1] if lines else ""
+    except OSError:
+        return ""
+
+
+def status():
+    part = partition()
+    src = mounted_source()
+    disk = parent_disk(part)
+    st = {
+        "root": ROOT,
+        "configured": drive_uuid() is not None,
+        "present": part is not None,
+        "device": part,
+        "mounted": src is not None,
+        "mounted_from": src,
+        "model": " ".join(x for x in (read_sys("/sys/block/%s/device/vendor" % disk),
+                                      read_sys("/sys/block/%s/device/model" % disk)) if x) if disk else "",
+        "disk": disk,
+        "total": None, "free": None, "used": None,
+    }
+    if st["mounted"]:
+        try:
+            du = shutil.disk_usage(ROOT)
+            st.update(total=du.total, free=du.free, used=du.total - du.free)
+        except OSError:
+            pass
+    st["app"], st["app_boot"] = app_state()
+    st["backup_configured"] = os.path.exists(BACKUP_BIN)
+    st["backup_last"] = last_backup() if st["backup_configured"] else ""
+    st["host"] = socket.gethostname()
+    st["port"] = PORT
+    st["url"] = PUBLIC_URL
+    return st
+
+
+def human(n):
+    if n is None:
+        return "?"
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if n < 1024 or unit == "TB":
+            return ("%.1f %s" % (n, unit)).replace(".0 ", " ")
+        n /= 1024.0
+
+
+def print_status(st, url=True):
+    dot_on, dot_off, dot_mid = c("32", "●"), c("2", "○"), c("33", "●")
+    if not st["configured"]:
+        drive = dot_off + " Not set up yet (run setup-pifiles.sh)"
+    elif st["mounted"]:
+        drive = "%s Mounted at %s · %s free of %s" % (dot_on, st["root"], human(st["free"]), human(st["total"]))
+        if st["model"] or st["device"]:
+            drive += c("2", "  (%s)" % ", ".join(x for x in (st["model"], st["device"]) if x))
+    elif st["present"]:
+        drive = dot_mid + " Plugged in, not mounted"
+    else:
+        drive = dot_off + " Not plugged in"
+    app = {"active": dot_on + " Running", "inactive": dot_off + " Stopped", "failed": c("31", "●") + " Crashed (see app log)"}\
+        .get(st["app"], dot_mid + " " + st["app"].capitalize())
+    app += c("2", " · starts at boot" if st["app_boot"] == "enabled" else " · does NOT start at boot")
+    print("  Drive  : " + drive)
+    print("  App    : " + app)
+    if url:
+        print("  Open   : " + (PUBLIC_URL or "http://%s:%s" % (ts_name(), st["port"])))
+    if st["backup_configured"]:
+        print("  Backup : " + (st["backup_last"] or "no backup has run yet"))
+
+
+# --------------------------------------------------------------------------- #
+# Actions
+# --------------------------------------------------------------------------- #
+def app_active():
+    return quiet(["systemctl", "is-active", APP_UNIT]) == "active"
+
+
+def a_mount():
+    st = status()
+    if not st["configured"]:
+        raise Fail("The drive isn't set up yet. Run setup-pifiles.sh first.")
+    if st["mounted"]:
+        ok("Already mounted at %s." % ROOT)
+        return
+    if not st["present"]:
+        raise Fail("Drive not detected. Plug it into a blue USB port and wait 5 seconds. "
+                   "If you ejected it, unplug it and plug it back in.")
+    code, out = run(["mount", ROOT])
+    if code != 0 or not mounted_source() and not DRY:
+        raise Fail("Couldn't mount the drive." + (" " + out.splitlines()[-1] if out else ""))
+    ok("Mounted at %s. Your files are available." % ROOT)
+
+
+def a_eject(stop_app_if_busy=False):
+    st = status()
+    if st["mounted"]:
+        run(["sync"])
+        code, out = run(["umount", ROOT])
+        if code != 0 and "busy" in out.lower() and stop_app_if_busy and app_active():
+            say("The app is still using the drive, so stopping it first.")
+            run(["systemctl", "stop", APP_UNIT])
+            code, out = run(["umount", ROOT])
+        if code != 0:
+            if "busy" in out.lower():
+                if shutil.which("fuser"):
+                    run(["fuser", "-vm", ROOT])
+                raise Fail("Something is still using the drive, maybe an upload or download, "
+                           "or a terminal open inside %s. Wait for it to finish (or run 'cd ~') and "
+                           "try again, or use 'Stop app & eject'." % ROOT)
+            raise Fail("Couldn't unmount the drive.")
+        ok("Unmounted. Your files stay on the drive.")
+    elif st["present"]:
+        say("The drive isn't mounted.")
+    else:
+        say("No drive is plugged in. Nothing to eject.")
+        return
+    disk = parent_disk(partition())
+    if disk:
+        dev = "/dev/" + disk
+        if shutil.which("udisksctl"):
+            code, _ = run(["udisksctl", "power-off", "-b", dev])
+        else:
+            code, _ = run("sync && echo 1 > /sys/block/%s/device/delete" % shlex.quote(disk))
+        if code == 0:
+            ok("Drive powered off.")
+        else:
+            warn("Couldn't power the drive off, but it's unmounted, so unplugging is still safe.")
+    ok("Safe to unplug the drive now. Plug it back in any time; it mounts automatically.")
+
+
+def _delayed(what, title):
+    """From the web page, stop/restart after 2 s so the page gets the reply first."""
+    unit = "pifiles-%s-%d" % (what, int(time.time()))
+    code, _ = run(["systemd-run", "--quiet", "--collect", "--unit=" + unit, "--on-active=2",
+                   "/bin/systemctl", what, APP_UNIT])
+    if code != 0:
+        raise Fail("Couldn't schedule the %s." % title)
+    ok("%s in 2 seconds." % title)
+
+
+def a_start():
+    if app_active():
+        ok("The app is already running.")
+        return
+    code, _ = run(["systemctl", "start", APP_UNIT])
+    time.sleep(1.5)
+    if code != 0 or (not DRY and not app_active()):
+        run(["journalctl", "-u", APP_UNIT, "-n", "15", "--no-pager", "-o", "cat"])
+        raise Fail("The app didn't start. The log above shows why.")
+    ok("App started: " + (PUBLIC_URL or "http://%s:%s" % (ts_name(), PORT)))
+
+
+def a_stop():
+    if not app_active():
+        ok("The app is already stopped.")
+        return
+    if WEB:
+        return _delayed("stop", "Stopping the app")
+    run(["systemctl", "stop", APP_UNIT])
+    ok("App stopped. Start it again with: pifiles-ctl start")
+
+
+def a_restart():
+    if WEB:
+        return _delayed("restart", "Restarting the app")
+    run(["systemctl", "restart", APP_UNIT])
+    time.sleep(1.5)
+    if not DRY and not app_active():
+        raise Fail("The app didn't come back up. See: pifiles-ctl applog")
+    ok("App restarted.")
+
+
+def a_off():
+    a_eject(stop_app_if_busy=True)
+    if app_active() or DRY:
+        if WEB:
+            _delayed("stop", "Stopping the app")
+        else:
+            run(["systemctl", "stop", APP_UNIT])
+            ok("App stopped.")
+    ok("Everything is off. To turn it back on: plug the drive in, then run: pifiles-ctl start")
+
+
+def a_boot(on):
+    run(["systemctl", "enable" if on else "disable", APP_UNIT])
+    ok("The app will %sstart automatically at boot." % ("" if on else "NOT "))
+
+
+def a_backup():
+    if not os.path.exists(BACKUP_BIN):
+        raise Fail("No backup is set up. Re-run setup-pifiles.sh with --keep-data --backup-dir /path/on/other/drive")
+    if not mounted_source() and not DRY:
+        raise Fail("The drive isn't mounted, so there's nothing to back up.")
+    if WEB:
+        code, out = run(["systemd-run", "--quiet", "--collect", "--unit=pifiles-backup-now",
+                         "/bin/sh", "-c", "%s >> %s 2>&1" % (BACKUP_BIN, BACKUP_LOG)])
+        if code != 0:
+            raise Fail("A backup is already running." if "already" in out.lower() else "Couldn't start the backup.")
+        ok("Backup started in the background. Its result shows under Backup when it's done.")
+        return
+    code, _ = run("%s 2>&1 | tee -a %s" % (BACKUP_BIN, BACKUP_LOG))
+    if code != 0:
+        raise Fail("The backup failed. See the output above.")
+    ok("Backup finished.")
+
+
+def a_passwd():
+    if WEB:
+        raise Fail("Change the password on the Pi: sudo pifiles-passwd")
+    say("$ " + PASSWD_BIN)
+    if DRY:
+        return
+    if subprocess.call([PASSWD_BIN]) != 0:
+        raise Fail("Password not changed.")
+
+
+def a_log(n=200):
+    lines = []
+    for path in (LOG_FILE + ".1", LOG_FILE):
+        try:
+            with open(path, errors="replace") as f:
+                lines.extend(f.read().splitlines())
+        except OSError:
+            pass
+    lines = lines[-n:]
+    print("\n".join(lines) if lines else "(the log is empty: no actions yet)", flush=True)
+
+
+def a_applog(n=150):
+    out = quiet(["journalctl", "-u", APP_UNIT, "-n", str(n), "--no-pager", "-o", "short-iso"])
+    print(out or "(no app log entries)", flush=True)
+
+
+ACTIONS = {
+    "mount": ("Mount drive", a_mount),
+    "eject": ("Eject drive", a_eject),
+    "start": ("Start app", a_start),
+    "stop": ("Stop app", a_stop),
+    "restart": ("Restart app", a_restart),
+    "off": ("Stop app & eject drive", a_off),
+    "boot-on": ("Start app at boot", lambda: a_boot(True)),
+    "boot-off": ("Don't start app at boot", lambda: a_boot(False)),
+    "backup": ("Run backup", a_backup),
+    "passwd": ("Change password", a_passwd),
+}
+
+
+def perform(action):
+    title, fn = ACTIONS[action]
+    header = "[%s] ▶ %s" % (SOURCE, title)
+    print(c("1", "▶ " + title) + (c("2", "  (dry run: nothing is changed)") if DRY else ""), flush=True)
+    LOG.write(header)
+    try:
+        fn()
+        LOG.write("[%s] ✓ %s: done" % (SOURCE, title))
+        return 0
+    except Fail as e:
+        print(c("31", "✗ " + str(e)), flush=True)
+        LOG.write("✗ " + str(e))
+        LOG.write("[%s] ✗ %s: failed" % (SOURCE, title))
+        return 1
+    except KeyboardInterrupt:
+        LOG.write("[%s] ✗ %s: cancelled" % (SOURCE, title))
+        return 130
+
+
+# --------------------------------------------------------------------------- #
+# Entry points
+# --------------------------------------------------------------------------- #
+def socket_mode():
+    """Called by systemd for each connection from the web app (stdin/stdout = socket)."""
+    global SOURCE, COLOR, WEB
+    COLOR, WEB = False, True
+    line = sys.stdin.readline(200).strip().split()
+    action = line[0] if line else ""
+    ip = ""
+    if len(line) > 1:
+        try:
+            ip = str(ipaddress.ip_address(line[1]))
+        except ValueError:
+            ip = ""
+    SOURCE = "web" + (" " + ip if ip else "")
+    if action not in WEB_ACTIONS:
+        print("Action not allowed from the web page.")
+        code = 2
+    elif action == "status":
+        print(json.dumps(status()))
+        code = 0
+    elif action == "log":
+        a_log(300)
+        code = 0
+    elif action == "applog":
+        a_applog(200)
+        code = 0
+    else:
+        code = perform(action)
+    print("__EXIT__ %d" % code, flush=True)
+    return 0
+
+
+def as_root():
+    if os.geteuid() == 0 or DRY:
+        return
+    me = os.path.realpath(__file__)
+    try:
+        os.execvp("sudo", ["sudo", sys.executable, "-I", me] + sys.argv[1:])
+    except OSError:
+        sys.exit("This needs sudo.")
+
+
+def menu():
+    items = [
+        ("1", "mount", "Mount drive"),
+        ("2", "eject", "Eject drive (safe to unplug)"),
+        ("3", "start", "Start app"),
+        ("4", "stop", "Stop app"),
+        ("5", "restart", "Restart app"),
+        ("6", "off", "Turn everything off (stop app + eject drive)"),
+        ("7", "boot", "Start app at boot: on/off"),
+        ("8", "backup", "Run backup now"),
+        ("9", "passwd", "Change password"),
+        ("10", "log", "Show command log"),
+        ("11", "applog", "Show app log"),
+    ]
+    me = os.path.realpath(__file__)
+    while True:
+        if COLOR:
+            print("\033[2J\033[H", end="")
+        print(c("1", "  PiFiles control") + c("2", "   (every command is shown and logged)"))
+        print(c("2", "  " + "─" * 52))
+        st = status()
+        print_status(st)
+        print()
+        for key, action, label in items:
+            if action == "boot":
+                label = "Start app at boot: " + (c("32", "ON") if st["app_boot"] == "enabled" else c("33", "OFF"))
+            print("  %3s) %s" % (key, label))
+        print("    q) Quit")
+        try:
+            choice = input("\n  Choose: ").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return
+        if choice in ("q", "quit", "exit", ""):
+            if choice:
+                return
+            continue
+        match = [i for i in items if i[0] == choice]
+        if not match:
+            continue
+        action = match[0][1]
+        if action == "boot":
+            action = "boot-off" if st["app_boot"] == "enabled" else "boot-on"
+        if action in ("eject", "off", "stop"):
+            sure = input("  %s. Continue? [y/N] " % {"eject": "Eject the drive",
+                                                       "off": "Stop the app and eject the drive",
+                                                       "stop": "Stop the app (the web page will go offline)"}[action])
+            if sure.strip().lower() != "y":
+                continue
+        print()
+        args = ["sudo", sys.executable, "-I", me] + (["--dry-run"] if DRY else []) + [action]
+        if action in ("log", "applog"):
+            args.append("80")
+        subprocess.call(args)
+        try:
+            input(c("2", "\n  Press Enter to go back to the menu..."))
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return
+
+
+def main():
+    global DRY, SOURCE
+    args = sys.argv[1:]
+    if "--socket" in args:
+        return socket_mode()
+    if "--dry-run" in args:
+        DRY = True
+        args.remove("--dry-run")
+    if not args:
+        if not sys.stdin.isatty():
+            sys.exit(__doc__)
+        return menu()
+    action = args[0]
+    if action in ("-h", "--help", "help"):
+        print(__doc__.strip())
+        return 0
+    if action == "status":
+        st = status()
+        if "--json" in args:
+            print(json.dumps(st, indent=2))
+        else:
+            print_status(st)
+        return 0
+    if action not in ROOT_ACTIONS:
+        print("Unknown action '%s'. Run: pifiles-ctl --help" % action)
+        return 2
+    as_root()
+    who = os.environ.get("SUDO_USER") or ("root" if os.geteuid() == 0 else os.environ.get("USER", ""))
+    SOURCE = "terminal" + (" " + who if who else "")
+    n = int(args[1]) if len(args) > 1 and args[1].isdigit() else None
+    if action == "log":
+        a_log(n or 200)
+        return 0
+    if action == "applog":
+        a_applog(n or 150)
+        return 0
+    return perform(action)
+
+
+if __name__ == "__main__":
+    sys.exit(main() or 0)

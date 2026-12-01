@@ -1,0 +1,2 @@
+# PiFiles: mount the storage drive at /srv/files as soon as it is plugged in
+ACTION=="add", SUBSYSTEM=="block", ENV{ID_FS_UUID}=="1a2b3c4d-0000-4000-8000-123456789abc", TAG+="systemd", ENV{SYSTEMD_WANTS}+="srv-files.mount"
