@@ -1,0 +1,77 @@
+# LOCAL SIMULATION ONLY (Mac / laptop with Docker Desktop). Never used on the Pi.
+# Start it with:  local/run-local.sh docker
+#
+# Differences from the Pi's /opt/pifiles/compose.yaml, and why:
+#   - Published port 127.0.0.1:8000 instead of network_mode: host.
+#     Docker Desktop runs containers inside a Linux VM, so "host" networking would
+#     mean the VM, not your Mac. The catch: every request now arrives from the
+#     Docker gateway address, so PIFILES_ALLOW includes the private Docker ranges
+#     and Tailscale identity headers are NOT trusted (PIFILES_TRUST_PROXY=0).
+#     This is exactly the trust problem the Pi avoids by using host networking.
+#   - The "USB drive" is the folder local/data/srv/files, not a real mount, so
+#     PIFILES_REQUIRE_MOUNT=0 and /srv is mounted read-write.
+#   - fake-ctl stands in for the root-owned pifiles-ctl service (systemd socket on the Pi).
+name: pifiles-local
+
+services:
+  app:
+    build: { context: ../opt/pifiles }
+    image: pifiles:local
+    container_name: pifiles-local
+    user: "${PIFILES_UID:-1000}:${PIFILES_GID:-1000}"
+    ports:
+      - "127.0.0.1:${PIFILES_LOCAL_PORT:-8000}:8000"
+    environment:
+      PIFILES_ROOT: /srv/files
+      PIFILES_HOST: 0.0.0.0
+      PIFILES_PORT: "8000"
+      PIFILES_REQUIRE_MOUNT: "0"
+      PIFILES_ALLOW: "127.0.0.0/8,::1/128,172.16.0.0/12,192.168.0.0/16"
+      PIFILES_TRUST_PROXY: "0"
+      PIFILES_AUTH_FILE: /etc/pifiles/auth.json
+      PIFILES_STATE_DIR: /var/lib/pifiles
+      PIFILES_DB: /var/lib/pifiles/pifiles.db
+      PIFILES_CTL_SOCKET: /run/pifiles/ctl.sock
+    volumes:
+      - ./data/srv:/srv
+      - ./data/etc:/etc/pifiles:ro
+      - ./data/state:/var/lib/pifiles
+      - ../opt/pifiles/doom:/app/doom:ro
+      - ctl-run:/run/pifiles
+    # Same hardening as the Pi's compose.yaml
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 256
+    mem_limit: 512m
+    healthcheck:
+      test: ["CMD", "python3", "-I", "-c",
+             "import urllib.request as u; u.urlopen(u.Request('http://127.0.0.1:8000/api/session', headers={'Host': 'localhost'}), timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      start_period: 5s
+      retries: 3
+    depends_on: [ctl]
+
+  ctl:
+    # Simulated pifiles-ctl. Runs as root like the real one, but can only
+    # rename the drive folder and print the commands it would run.
+    build: { context: ../opt/pifiles }
+    image: pifiles:local
+    container_name: pifiles-local-ctl
+    user: "0:0"
+    command: ["python3", "-I", "-u", "/local/fake-ctl.py", "/run/pifiles/ctl.sock", "/srv"]
+    environment:
+      FAKE_CTL_GID: "${PIFILES_GID:-1000}"
+    volumes:
+      - ./fake-ctl.py:/local/fake-ctl.py:ro
+      - ./data/srv:/srv
+      - ctl-run:/run/pifiles
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER]
+    security_opt: ["no-new-privileges:true"]
+
+volumes:
+  ctl-run: {}

@@ -5,6 +5,12 @@ the Pi exactly: `opt/pifiles/server.py` in this zip is `/opt/pifiles/server.py` 
 
 Architecture diagram: https://claude.ai/artifact/EXDZScrNedLGFXCL96AaSZ
 
+## Try it on a Mac first
+
+No Pi yet? `local/README.md` shows how to run PiFiles on your Mac as a simulation
+(`local/run-local.sh setup`, then `local/run-local.sh python` or `docker`), with a folder
+standing in for the USB drive.
+
 ## Where things are
 
 Everything is on the **microSD card**, except `/srv/files`, which is the **USB drive**.
